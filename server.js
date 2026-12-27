@@ -314,6 +314,22 @@ function handlePoolCommand(ws, current, rawText) {
   return false;
 }
 
+const RATE_WINDOW_MS = 5000;
+const RATE_MAX_EVENTS = 8;
+const clientEvents = new Map();
+
+function isRateLimited(ws) {
+  const now = Date.now();
+  const timestamps = (clientEvents.get(ws) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (timestamps.length >= RATE_MAX_EVENTS) {
+    clientEvents.set(ws, timestamps);
+    return true;
+  }
+  timestamps.push(now);
+  clientEvents.set(ws, timestamps);
+  return false;
+}
+
 wss.on("connection", (ws) => {
   const id = crypto.randomUUID();
   const initialNick = `vieras_${id.slice(0, 4)}`;
@@ -511,6 +527,7 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
+    clientEvents.delete(ws);
     const leaving = clients.get(ws);
     clients.delete(ws);
     if (leaving) {
