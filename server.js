@@ -51,6 +51,49 @@ const matches = [
 
 let nextMatchId = 4;
 
+function normalizeDiscordUrl(value) {
+  if (value === undefined) return { valid: true, value: undefined };
+  if (typeof value !== "string") return { valid: false };
+  const trimmed = value.trim();
+  if (!trimmed) return { valid: true, value: undefined };
+
+  const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let url;
+  try {
+    url = new URL(withProtocol);
+  } catch {
+    return { valid: false };
+  }
+
+  if (url.protocol !== "https:" || url.username || url.password || url.port) {
+    return { valid: false };
+  }
+
+  const host = url.hostname.toLowerCase();
+  const isShortInvite =
+    host === "discord.gg" && /^\/[A-Za-z0-9_-]+\/?$/.test(url.pathname);
+  const isDiscordInvite =
+    (host === "discord.com" || host === "www.discord.com") &&
+    /^\/invite\/[A-Za-z0-9_-]+\/?$/i.test(url.pathname);
+  return isShortInvite || isDiscordInvite
+    ? { valid: true, value: url.toString() }
+    : { valid: false };
+}
+
+function normalizeVoiceLabel(value) {
+  if (value === undefined) return { valid: true, value: undefined };
+  if (typeof value !== "string") return { valid: false };
+  const label = value.trim();
+  const hasControlCharacters = [...label].some((character) => {
+    const code = character.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+  if (hasControlCharacters || label.length > 40) {
+    return { valid: false };
+  }
+  return { valid: true, value: label || undefined };
+}
+
 function sendJson(ws, payload) {
   if (ws.readyState === ws.OPEN) {
     ws.send(JSON.stringify(payload));
@@ -436,7 +479,42 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    if (msg.type === "pool_add" && msg.title) {
+    if (msg.type === "pool_add") {
+      if (typeof msg.title !== "string" || !msg.title.trim()) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Matsin otsikko puuttuu.",
+          ts: Date.now(),
+        });
+        return;
+      }
+
+      const discordUrl = normalizeDiscordUrl(msg.discordUrl);
+      if (!discordUrl.valid) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Discord-linkin pitää olla kelvollinen discord.gg- tai discord.com/invite-kutsu.",
+          ts: Date.now(),
+        });
+        return;
+      }
+
+      const voiceLabel = normalizeVoiceLabel(msg.voiceLabel);
+      if (!voiceLabel.valid) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Puhekanavan nimi on virheellinen tai liian pitkä (enintään 40 merkkiä).",
+          ts: Date.now(),
+        });
+        return;
+      }
+
       const game = ["CS2", "LoL", "Retro"].includes(msg.game) ? msg.game : "CS2";
       const maxPlayers = Math.max(2, Math.min(10, Number(msg.maxPlayers) || 5));
       const match = {
@@ -448,6 +526,8 @@ wss.on("connection", (ws) => {
         maxPlayers,
         owner: current.nick,
         members: [current.nick],
+        ...(discordUrl.value ? { discordUrl: discordUrl.value } : {}),
+        ...(voiceLabel.value ? { voiceLabel: voiceLabel.value } : {}),
       };
       matches.unshift(match);
       broadcastPool();
