@@ -1,12 +1,17 @@
-﻿{
+{
   "name": "matsikannu-server",
   "version": "1.0.0",
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "dependencies": {
+    "better-sqlite3": "^13.2.0",
     "ws": "^8.18.0"
   }
 }

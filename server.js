@@ -1,5 +1,7 @@
 ﻿import crypto from "node:crypto";
+import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
+import { createAuthService } from "./auth.js";
 
 const PORT = Number(process.env.PORT || 8080);
 const DEFAULT_ROOM = "#matsi";
@@ -11,7 +13,80 @@ const DEFAULT_TOPICS = new Map([
   ["#retro", "Retro & co-op – LAN-fiilis ja klassikot"],
 ]);
 
-const wss = new WebSocketServer({ port: PORT });
+const wss = new WebSocketServer({ noServer: true });
+const auth = createAuthService({
+  onSessionRevoked(session) {
+    for (const client of wss.clients) {
+      if (client.authSessionHash === session.tokenHash) {
+        client.close(4001, "Session ended");
+      }
+    }
+  },
+});
+const httpServer = createServer(async (request, response) => {
+  const url = new URL(request.url || "/", "http://localhost");
+  const origin = request.headers.origin;
+  const isSteamCallback =
+    url.pathname === "/api/auth/steam/callback" && request.method === "GET";
+  response.setHeader("Vary", "Origin");
+  if (
+    origin &&
+    origin !== auth.webOrigin &&
+    !(isSteamCallback && origin === "https://steamcommunity.com")
+  ) {
+    response.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+    response.end(JSON.stringify({ error: "Origin is not allowed." }));
+    return;
+  }
+  if (origin === auth.webOrigin) {
+    response.setHeader("Access-Control-Allow-Origin", auth.webOrigin);
+    response.setHeader("Access-Control-Allow-Credentials", "true");
+  }
+  if (request.method === "OPTIONS") {
+    response.writeHead(204, {
+      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Max-Age": "600",
+    });
+    response.end();
+    return;
+  }
+
+  try {
+    if (await auth.handleRequest(request, response, url)) return;
+    if (url.pathname === "/health" && request.method === "GET") {
+      response.writeHead(200, {
+        "Cache-Control": "no-store",
+        "Content-Type": "application/json; charset=utf-8",
+      });
+      response.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    response.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+    response.end(JSON.stringify({ error: "Not found." }));
+  } catch (error) {
+    console.error("HTTP request failed:", error);
+    if (!response.headersSent) {
+      response.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+    }
+    response.end(JSON.stringify({ error: "Internal server error." }));
+  }
+});
+
+httpServer.on("upgrade", (request, socket, head) => {
+  const origin = request.headers.origin;
+  if (origin && origin !== auth.webOrigin) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(request, socket, head, (ws) => {
+    const session = auth.getWebSocketSession(request);
+    ws.authSessionHash = session?.tokenHash || null;
+    ws.authUser = session?.user || null;
+    wss.emit("connection", ws, request);
+  });
+});
 const clients = new Map(); // ws -> { id, nick, room }
 const roomTopics = new Map(DEFAULT_TOPICS);
 const roomHistory = new Map([[DEFAULT_ROOM, []]]);
@@ -384,8 +459,16 @@ function isRateLimited(ws) {
 
 wss.on("connection", (ws) => {
   const id = crypto.randomUUID();
-  const initialNick = `vieras_${id.slice(0, 4)}`;
-  const meta = { id, nick: initialNick, room: DEFAULT_ROOM };
+  const desiredNick = ws.authUser?.username || `vieras_${id.slice(0, 4)}`;
+  const initialNick = isNickTaken(desiredNick)
+    ? `${desiredNick.slice(0, 15)}_${id.slice(0, 4)}`
+    : desiredNick;
+  const meta = {
+    id,
+    nick: initialNick,
+    room: DEFAULT_ROOM,
+    userId: ws.authUser?.id || null,
+  };
   clients.set(ws, meta);
 
   sendJson(ws, { type: "nick_assigned", nick: initialNick });
@@ -622,4 +705,10 @@ wss.on("error", (err) => {
   console.error("WebSocketServer error:", err.message);
 });
 
-console.log(`Matsikannu WebSocket käynnissä: ws://localhost:${PORT}`);
+httpServer.on("error", (err) => {
+  console.error("Matsikannu HTTP server error:", err.message);
+});
+
+httpServer.listen(PORT, "0.0.0.0", () => {
+  console.log(`Matsikannu HTTP/WebSocket käynnissä portissa ${PORT}`);
+});

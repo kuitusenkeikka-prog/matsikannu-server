@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
@@ -18,8 +21,8 @@ async function getAvailablePort() {
   return port;
 }
 
-function createClient(port) {
-  const socket = new WebSocket(`ws://127.0.0.1:${port}`);
+function createClient(port, options = {}) {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}`, options);
   const queue = [];
   const waiters = [];
 
@@ -57,10 +60,10 @@ function createClient(port) {
   };
 }
 
-async function connectWithRetry(port) {
+async function connectWithRetry(port, options = {}) {
   let lastError;
   for (let attempt = 0; attempt < 30; attempt += 1) {
-    const client = createClient(port);
+    const client = createClient(port, options);
     try {
       await new Promise((resolve, reject) => {
         client.socket.once("open", resolve);
@@ -76,10 +79,62 @@ async function connectWithRetry(port) {
   throw lastError ?? new Error("WebSocket server did not start");
 }
 
+function startServer(port, extraEnv = {}) {
+  return spawn(process.execPath, [serverPath], {
+    env: {
+      ...process.env,
+      NODE_ENV: "test",
+      PORT: String(port),
+      SESSION_SECRET: "test-session-secret-012345678901234567890",
+      AUTH_DB_PATH: ":memory:",
+      COOKIE_SECURE: "false",
+      ...extraEnv,
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+}
+
+async function stopServer(server) {
+  if (server.exitCode !== null || server.signalCode !== null) return;
+  const exited = new Promise((resolve) => {
+    const timer = setTimeout(resolve, 2000);
+    server.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  server.kill();
+  await exited;
+}
+
+async function waitForAuthApi(port, server) {
+  let lastError;
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/auth/me`);
+      if (response.ok) return;
+    } catch (error) {
+      lastError = error;
+    }
+    if (server.exitCode !== null) {
+      throw new Error(`Auth server exited before startup: ${lastError || server.exitCode}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw lastError ?? new Error("Auth API did not start");
+}
+
 test("pool creation and membership broadcasts preserve normalized match details", { timeout: 15000 }, async () => {
   const port = await getAvailablePort();
   const server = spawn(process.execPath, [serverPath], {
-    env: { ...process.env, PORT: String(port) },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      NODE_ENV: "test",
+      SESSION_SECRET: "test-session-secret-012345678901234567890",
+      AUTH_DB_PATH: ":memory:",
+      COOKIE_SECURE: "false",
+    },
     stdio: ["ignore", "ignore", "pipe"],
   });
   let serverError = "";
@@ -264,16 +319,149 @@ test("pool creation and membership broadcasts preserve normalized match details"
     throw error;
   } finally {
     for (const client of clients) client.socket.close();
-    if (server.exitCode === null && server.signalCode === null) {
-      const exited = new Promise((resolve) => {
-        const timer = setTimeout(resolve, 2000);
-        server.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-      server.kill();
-      await exited;
-    }
+    await stopServer(server);
+  }
+});
+
+test("account sessions survive reloads, authenticate WebSockets, and revoke on logout", { timeout: 30000 }, async () => {
+  const port = await getAvailablePort();
+  const dataDirectory = await mkdtemp(path.join(os.tmpdir(), "matsikannu-auth-"));
+  const databasePath = path.join(dataDirectory, "accounts.sqlite");
+  let server = startServer(port, { AUTH_STORE_PATH: databasePath });
+  const clients = [];
+
+  try {
+    await waitForAuthApi(port, server);
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const password = "correct horse battery staple";
+    const weakRegistration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "samu", password: "short" }),
+    });
+    assert.equal(weakRegistration.status, 400);
+
+    const registration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "samu",
+        email: "samu@example.test",
+        password,
+      }),
+    });
+    assert.equal(registration.status, 201);
+    const registered = await registration.json();
+    assert.equal(registered.user.username, "samu");
+    assert.equal(registered.user.email, "samu@example.test");
+    assert.equal("passwordHash" in registered.user, false);
+
+    const registerCookie = registration.headers.get("set-cookie");
+    assert.match(registerCookie, /HttpOnly/i);
+    assert.match(registerCookie, /SameSite=Lax/i);
+    const registerToken = registerCookie.split(";", 1)[0];
+    const sessionResponse = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: registerToken },
+    });
+    assert.deepEqual(await sessionResponse.json(), {
+      authenticated: true,
+      user: {
+        id: registered.user.id,
+        username: "samu",
+        email: "samu@example.test",
+        steamId: null,
+        steamPersona: null,
+      },
+      steamEnabled: false,
+    });
+    const allowedOrigin = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Origin: "http://localhost:5173" },
+    });
+    assert.equal(
+      allowedOrigin.headers.get("access-control-allow-origin"),
+      "http://localhost:5173",
+    );
+    assert.equal(
+      allowedOrigin.headers.get("access-control-allow-credentials"),
+      "true",
+    );
+
+    const authenticatedSocket = await connectWithRetry(port, {
+      headers: { Cookie: registerToken },
+    });
+    clients.push(authenticatedSocket);
+    const accountNick = await authenticatedSocket.waitFor(
+      (message) => message.type === "nick_assigned",
+    );
+    assert.equal(accountNick.nick, "samu");
+
+    const logoutClosed = new Promise((resolve) => {
+      authenticatedSocket.socket.once("close", (code) => resolve(code));
+    });
+    const logout = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: "POST",
+      headers: { Cookie: registerToken, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(logout.status, 200);
+    assert.match(logout.headers.get("set-cookie"), /Max-Age=0/);
+    assert.equal(await logoutClosed, 4001);
+    const loggedOut = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: registerToken },
+    });
+    assert.equal((await loggedOut.json()).authenticated, false);
+
+    const login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: "SAMU@example.test", password }),
+    });
+    assert.equal(login.status, 200);
+    const loginCookie = login.headers.get("set-cookie").split(";", 1)[0];
+
+    await stopServer(server);
+    const nextPort = await getAvailablePort();
+    server = startServer(nextPort, { AUTH_STORE_PATH: databasePath });
+    await waitForAuthApi(nextPort, server);
+    const restoredSession = await fetch(
+      `http://127.0.0.1:${nextPort}/api/auth/me`,
+      { headers: { Cookie: loginCookie } },
+    );
+    assert.equal((await restoredSession.json()).authenticated, true);
+
+    const rejectedOrigin = await fetch(
+      `http://127.0.0.1:${nextPort}/api/auth/me`,
+      { headers: { Origin: "https://attacker.example" } },
+    );
+    assert.equal(rejectedOrigin.status, 403);
+  } finally {
+    for (const client of clients) client.socket.close();
+    await stopServer(server);
+    await rm(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("authentication endpoints rate-limit repeated attempts", { timeout: 15000 }, async () => {
+  const port = await getAvailablePort();
+  const server = startServer(port, { AUTH_RATE_LIMIT: "2" });
+  try {
+    await waitForAuthApi(port, server);
+    const url = `http://127.0.0.1:${port}/api/auth/login`;
+    const attempts = await Promise.all(
+      Array.from({ length: 3 }, () =>
+        fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        }),
+      ),
+    );
+    assert.deepEqual(
+      attempts.map((response) => response.status),
+      [400, 400, 429],
+    );
+    assert.ok(Number(attempts[2].headers.get("retry-after")) > 0);
+  } finally {
+    await stopServer(server);
   }
 });
