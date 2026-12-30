@@ -6,6 +6,7 @@ import Database from "better-sqlite3";
 
 const scrypt = promisify(crypto.scrypt);
 const SESSION_COOKIE = "matsi_session";
+const STEAM_LOGIN_COOKIE = "matsi_steam_login";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30;
 const PASSWORD_COST = 32768;
 const PASSWORD_BLOCK_SIZE = 8;
@@ -269,12 +270,9 @@ export function createAuthService({
     throw new Error("WEB_ORIGIN must be an origin URL without a path.");
   }
 
-  const steamEnabled = isEnabled(env.STEAM_ENABLED);
   const publicBaseUrl = env.PUBLIC_BASE_URL || "";
-  if (steamEnabled && !publicBaseUrl) {
-    throw new Error("PUBLIC_BASE_URL is required when STEAM_ENABLED is true.");
-  }
-  if (steamEnabled) {
+  let publicOrigin = "";
+  if (publicBaseUrl) {
     const publicUrl = new URL(publicBaseUrl);
     if (
       publicUrl.pathname !== "/" ||
@@ -284,8 +282,41 @@ export function createAuthService({
     ) {
       throw new Error("PUBLIC_BASE_URL must be an HTTPS origin without a path.");
     }
+    publicOrigin = publicUrl.origin;
   }
-  const steamApiKey = env.STEAM_API_KEY || "";
+  const steamRealm = (env.STEAM_REALM || (publicOrigin ? `${publicOrigin}/` : "")).trim();
+  const steamReturnUrl = (
+    env.STEAM_RETURN_URL ||
+    (publicOrigin ? `${publicOrigin}/api/auth/steam/callback` : "")
+  ).trim();
+  const steamEnabled =
+    isEnabled(env.STEAM_ENABLED) && Boolean(steamRealm && steamReturnUrl);
+  if (steamEnabled) {
+    const realmUrl = new URL(steamRealm);
+    const returnUrl = new URL(steamReturnUrl);
+    if (
+      !["http:", "https:"].includes(realmUrl.protocol) ||
+      !["http:", "https:"].includes(returnUrl.protocol) ||
+      realmUrl.username ||
+      realmUrl.password ||
+      realmUrl.pathname !== "/" ||
+      realmUrl.search ||
+      realmUrl.hash ||
+      returnUrl.username ||
+      returnUrl.password ||
+      returnUrl.origin !== realmUrl.origin ||
+      returnUrl.pathname !== "/api/auth/steam/callback" ||
+      returnUrl.search ||
+      returnUrl.hash ||
+      (production &&
+        (realmUrl.protocol !== "https:" || returnUrl.protocol !== "https:"))
+    ) {
+      throw new Error(
+        "STEAM_REALM and STEAM_RETURN_URL must be matching HTTPS server URLs in production.",
+      );
+    }
+  }
+  const steamApiKey = (env.STEAM_API_KEY || "").trim();
   const steamApiBaseUrl =
     env.STEAM_API_BASE_URL || "https://api.steampowered.com";
   const steamApiUrl = new URL(steamApiBaseUrl);
@@ -366,6 +397,19 @@ export function createAuthService({
       session_hash TEXT NOT NULL,
       expires_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS steam_login_states (
+      state_hash TEXT PRIMARY KEY,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS user_reps (
+      id TEXT PRIMARY KEY NOT NULL,
+      from_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      to_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      comment TEXT CHECK (comment IS NULL OR length(comment) <= 120),
+      created_at INTEGER NOT NULL,
+      UNIQUE (from_user_id, to_user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_reps_to_user ON user_reps(to_user_id);
   `);
   const userColumns = new Set(
     db.pragma("table_info(users)").map((column) => column.name),
@@ -391,6 +435,29 @@ export function createAuthService({
     }
   }
   db.pragma("foreign_keys = ON");
+
+  const getRepStats = (userId, viewerId) => {
+    const { rep_count } = db
+      .prepare("SELECT COUNT(*) AS rep_count FROM user_reps WHERE to_user_id = ?")
+      .get(userId);
+    const viewerHasRepped = viewerId
+      ? Boolean(
+          db
+            .prepare(
+              "SELECT 1 FROM user_reps WHERE from_user_id = ? AND to_user_id = ?",
+            )
+            .get(viewerId, userId),
+        )
+      : false;
+    return {
+      rep_count,
+      viewer_has_repped: viewerHasRepped,
+    };
+  };
+  const profileUser = (row, viewerId) => ({
+    ...safeUser(row),
+    ...getRepStats(row.id, viewerId),
+  });
 
   const tokenHash = (token) =>
     crypto.createHmac("sha256", sessionSecret).update(token).digest("hex");
@@ -420,9 +487,18 @@ export function createAuthService({
   ];
   if (cookieSecure) cookieAttributes.push("Secure");
   if (env.COOKIE_DOMAIN) cookieAttributes.push(`Domain=${env.COOKIE_DOMAIN}`);
-  const setSessionCookie = (response, token) => {
+  const appendSetCookie = (response, cookie) => {
+    const existing = response.getHeader?.("Set-Cookie");
     response.setHeader(
       "Set-Cookie",
+      existing
+        ? [...(Array.isArray(existing) ? existing : [existing]), cookie]
+        : cookie,
+    );
+  };
+  const setSessionCookie = (response, token) => {
+    appendSetCookie(
+      response,
       `${SESSION_COOKIE}=${encodeURIComponent(token)}; Max-Age=${SESSION_TTL_SECONDS}; ${cookieAttributes.join("; ")}`,
     );
   };
@@ -583,25 +659,15 @@ export function createAuthService({
     });
   };
 
-  const createSteamLink = (session) => {
-    if (!steamEnabled || !publicBaseUrl) return null;
-    const state = crypto.randomBytes(32).toString("base64url");
-    const stateHash = tokenHash(state);
-    const callback = new URL("/api/auth/steam/callback", publicBaseUrl);
+  const createSteamDestination = (state) => {
+    const callback = new URL(steamReturnUrl);
     callback.searchParams.set("state", state);
-    const realm = `${new URL(publicBaseUrl).origin}/`;
-    const now = Date.now();
-    db.prepare("DELETE FROM steam_link_states WHERE expires_at <= ?").run(now);
-    db.prepare(
-      "INSERT INTO steam_link_states (state_hash, user_id, session_hash, expires_at) VALUES (?, ?, ?, ?)",
-    ).run(stateHash, session.user.id, session.tokenHash, now + 10 * 60 * 1000);
-
     const destination = new URL("https://steamcommunity.com/openid/login");
     const parameters = {
       "openid.ns": "http://specs.openid.net/auth/2.0",
       "openid.mode": "checkid_setup",
       "openid.return_to": callback.toString(),
-      "openid.realm": realm,
+      "openid.realm": `${new URL(steamRealm).origin}/`,
       "openid.identity": "http://specs.openid.net/auth/2.0/identifier_select",
       "openid.claimed_id": "http://specs.openid.net/auth/2.0/identifier_select",
     };
@@ -611,10 +677,66 @@ export function createAuthService({
     return destination.toString();
   };
 
+  const createSteamLink = (session) => {
+    const state = crypto.randomBytes(32).toString("base64url");
+    const stateHash = tokenHash(state);
+    const now = Date.now();
+    db.prepare("DELETE FROM steam_link_states WHERE expires_at <= ?").run(now);
+    db.prepare(
+      "INSERT INTO steam_link_states (state_hash, user_id, session_hash, expires_at) VALUES (?, ?, ?, ?)",
+    ).run(stateHash, session.user.id, session.tokenHash, now + 10 * 60 * 1000);
+    return createSteamDestination(state);
+  };
+
+  const createSteamLogin = (response) => {
+    const state = crypto.randomBytes(32).toString("base64url");
+    const now = Date.now();
+    db.prepare("DELETE FROM steam_login_states WHERE expires_at <= ?").run(now);
+    db.prepare(
+      "INSERT INTO steam_login_states (state_hash, expires_at) VALUES (?, ?)",
+    ).run(tokenHash(state), now + 10 * 60 * 1000);
+    const attributes = ["Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=600"];
+    if (cookieSecure) attributes.push("Secure");
+    appendSetCookie(
+      response,
+      `${STEAM_LOGIN_COOKIE}=${encodeURIComponent(state)}; ${attributes.join("; ")}`,
+    );
+    return createSteamDestination(state);
+  };
+
+  const clearSteamLoginCookie = (response) => {
+    const attributes = ["Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0"];
+    if (cookieSecure) attributes.push("Secure");
+    appendSetCookie(response, `${STEAM_LOGIN_COOKIE}=; ${attributes.join("; ")}`);
+  };
+
   const verifySteamAssertion = async (params) => {
     if (
       params.get("openid.mode") !== "id_res" ||
-      params.get("openid.ns") !== "http://specs.openid.net/auth/2.0"
+      params.get("openid.ns") !== "http://specs.openid.net/auth/2.0" ||
+      params.get("openid.op_endpoint") !==
+        "https://steamcommunity.com/openid/login"
+    ) {
+      return null;
+    }
+    const signedFields = new Set(
+      (params.get("openid.signed") || "").split(","),
+    );
+    if (
+      !["op_endpoint", "claimed_id", "identity", "return_to", "response_nonce"].every(
+        (field) => signedFields.has(field),
+      )
+    ) {
+      return null;
+    }
+    const nonce = params.get("openid.response_nonce") || "";
+    const nonceTimestamp = Date.parse(
+      /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)/.exec(nonce)?.[1] || "",
+    );
+    if (
+      !Number.isFinite(nonceTimestamp) ||
+      Date.now() - nonceTimestamp > 10 * 60 * 1000 ||
+      nonceTimestamp - Date.now() > 60 * 1000
     ) {
       return null;
     }
@@ -658,7 +780,7 @@ export function createAuthService({
   };
 
   const handleSteamCallback = async (request, response, url) => {
-    if (!steamEnabled || !publicBaseUrl) {
+    if (!steamEnabled) {
       redirectToAuth(response, "steam_error", "disabled");
       return;
     }
@@ -667,20 +789,35 @@ export function createAuthService({
     const linkState = db
       .prepare("SELECT * FROM steam_link_states WHERE state_hash = ?")
       .get(stateHash);
+    const loginState = db
+      .prepare("SELECT * FROM steam_login_states WHERE state_hash = ?")
+      .get(stateHash);
     const currentSession = getSession(request);
-    if (
-      !linkState ||
-      linkState.expires_at <= Date.now() ||
-      !currentSession ||
-      currentSession.user.id !== linkState.user_id ||
-      currentSession.tokenHash !== linkState.session_hash
-    ) {
+    const isLinkFlow = Boolean(
+      linkState &&
+        linkState.expires_at > Date.now() &&
+        currentSession &&
+        currentSession.user.id === linkState.user_id &&
+        currentSession.tokenHash === linkState.session_hash,
+    );
+    const loginCookie = parseCookies(request.headers.cookie)[STEAM_LOGIN_COOKIE];
+    const isLoginFlow = Boolean(
+      loginState &&
+        loginState.expires_at > Date.now() &&
+        loginCookie === state,
+    );
+    if (!isLinkFlow && !isLoginFlow) {
       redirectToAuth(response, "steam_error", "session_expired");
       return;
     }
-    db.prepare("DELETE FROM steam_link_states WHERE state_hash = ?").run(stateHash);
+    if (isLinkFlow) {
+      db.prepare("DELETE FROM steam_link_states WHERE state_hash = ?").run(stateHash);
+    } else {
+      db.prepare("DELETE FROM steam_login_states WHERE state_hash = ?").run(stateHash);
+      clearSteamLoginCookie(response);
+    }
 
-    const expectedReturnTo = new URL("/api/auth/steam/callback", publicBaseUrl);
+    const expectedReturnTo = new URL(steamReturnUrl);
     expectedReturnTo.searchParams.set("state", state);
     if (url.searchParams.get("openid.return_to") !== expectedReturnTo.toString()) {
       redirectToAuth(response, "steam_error", "invalid_response");
@@ -705,41 +842,233 @@ export function createAuthService({
     } catch (error) {
       console.error("Steam persona lookup failed:", error.message);
     }
-    try {
-      const result = db
-        .prepare(
-          `UPDATE users SET steam_id = ?, steam_persona = ?
-           WHERE id = ? AND (steam_id IS NULL OR steam_id = ?)`,
-        )
-        .run(steamId, persona, currentSession.user.id, steamId);
-      if (result.changes === 0) {
-        redirectToAuth(response, "steam_error", "already_linked");
-        return;
+    if (isLinkFlow) {
+      try {
+        const result = db
+          .prepare(
+            `UPDATE users SET steam_id = ?, steam_persona = COALESCE(?, steam_persona)
+             WHERE id = ? AND (steam_id IS NULL OR steam_id = ?)`,
+          )
+          .run(steamId, persona, currentSession.user.id, steamId);
+        if (result.changes === 0) {
+          redirectToAuth(response, "steam_error", "already_linked");
+          return;
+        }
+      } catch (error) {
+        if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
+          redirectToAuth(response, "steam_error", "already_linked");
+          return;
+        }
+        throw error;
       }
-    } catch (error) {
-      if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
-        redirectToAuth(response, "steam_error", "already_linked");
-        return;
-      }
-      throw error;
+      redirectToAuth(response, "steam", "linked");
+      return;
     }
-    redirectToAuth(response, "steam", "linked");
+
+    let user = db.prepare("SELECT * FROM users WHERE steam_id = ?").get(steamId);
+    let createdAccount = false;
+    if (user) {
+      if (persona) {
+        db.prepare("UPDATE users SET steam_persona = ? WHERE id = ?").run(
+          persona,
+          user.id,
+        );
+      }
+    } else {
+      const passwordHash = await hashPassword(
+        crypto.randomBytes(48).toString("base64url"),
+      );
+      const baseUsername = `steam_${steamId.slice(-8)}`;
+      for (let suffix = 0; suffix < 10_000; suffix += 1) {
+        const username =
+          suffix === 0 ? baseUsername : `${baseUsername}_${suffix}`;
+        if (
+          db.prepare("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE")
+            .get(username)
+        ) {
+          continue;
+        }
+        try {
+          db.prepare(
+            `INSERT INTO users
+             (id, username, email, password_hash, steam_id, steam_persona, created_at)
+             VALUES (?, ?, NULL, ?, ?, ?, ?)`,
+          ).run(
+            crypto.randomUUID(),
+            username,
+            passwordHash,
+            steamId,
+            persona,
+            Date.now(),
+          );
+          user = db.prepare("SELECT * FROM users WHERE steam_id = ?").get(steamId);
+          createdAccount = true;
+          break;
+        } catch (error) {
+          if (error.code !== "SQLITE_CONSTRAINT_UNIQUE") throw error;
+          user = db.prepare("SELECT * FROM users WHERE steam_id = ?").get(steamId);
+          if (user) break;
+        }
+      }
+      if (!user) {
+        redirectToAuth(response, "steam_error", "account_creation_failed");
+        return;
+      }
+    }
+    createSession(user.id, response);
+    redirectToAuth(response, "steam", createdAccount ? "created" : "logged_in");
   };
 
   const handleRequest = async (request, response, url) => {
     if (
       !url.pathname.startsWith("/api/auth/") &&
-      url.pathname !== "/api/profile/faceit-sync"
+      url.pathname !== "/api/profile/faceit-sync" &&
+      url.pathname !== "/api/leaderboard" &&
+      !url.pathname.startsWith("/api/users/")
     ) {
       return false;
     }
     try {
       const { pathname } = url;
+      if (pathname === "/api/leaderboard") {
+        if (request.method !== "GET") {
+          sendJson(
+            response,
+            405,
+            { error: "HTTP-metodia ei tueta." },
+            { Allow: "GET" },
+          );
+          return true;
+        }
+        const requestedLimit = url.searchParams.get("limit");
+        const parsedLimit =
+          requestedLimit === null ? 25 : Number(requestedLimit);
+        if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+          throw makeError(400, "Leaderboardin limit-arvon pitää olla positiivinen kokonaisluku.");
+        }
+        const limit = Math.min(parsedLimit, 100);
+        const viewer = getSession(request);
+        const rows = db
+          .prepare(
+            `SELECT users.*,
+                    COUNT(user_reps.id) AS rep_count,
+                    CASE WHEN ? IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM user_reps viewer_rep
+                      WHERE viewer_rep.from_user_id = ?
+                        AND viewer_rep.to_user_id = users.id
+                    ) THEN 1 ELSE 0 END AS viewer_has_repped
+             FROM users
+             LEFT JOIN user_reps ON user_reps.to_user_id = users.id
+             GROUP BY users.id
+             HAVING COUNT(user_reps.id) > 0
+             ORDER BY rep_count DESC, users.username COLLATE NOCASE ASC
+             LIMIT ?`,
+          )
+          .all(viewer?.user.id || null, viewer?.user.id || null, limit);
+        sendJson(response, 200, {
+          players: rows.map((row) => ({
+            id: row.id,
+            username: row.username,
+            rep_count: row.rep_count,
+            viewer_has_repped: Boolean(row.viewer_has_repped),
+            faceitLevel: row.faceit_level ?? null,
+            faceitElo: row.faceit_elo ?? null,
+            premierRating: row.premier_rating ?? null,
+            rankUpdatedAt: row.rank_updated_at ?? null,
+            faceit_nickname: row.faceit_nickname ?? null,
+            rank_source: row.rank_source ?? null,
+            faceit_synced_at: row.faceit_synced_at ?? null,
+          })),
+        });
+        return true;
+      }
+      const repRoute = /^\/api\/users\/([^/]+)\/rep$/.exec(pathname);
+      if (repRoute) {
+        if (!["POST", "DELETE"].includes(request.method)) {
+          sendJson(
+            response,
+            405,
+            { error: "HTTP-metodia ei tueta." },
+            { Allow: "POST, DELETE" },
+          );
+          return true;
+        }
+        if (request.headers.origin !== webOrigin) {
+          sendJson(response, 403, { error: "Origin is not allowed." });
+          return true;
+        }
+        const session = getSession(request);
+        if (!session) {
+          sendJson(response, 401, { error: "Kirjaudu sisään antaaksesi +repin." });
+          return true;
+        }
+        let targetUserId;
+        try {
+          targetUserId = decodeURIComponent(repRoute[1]);
+        } catch {
+          throw makeError(400, "Virheellinen käyttäjätunniste.");
+        }
+        const target = db
+          .prepare("SELECT id FROM users WHERE id = ?")
+          .get(targetUserId);
+        if (!target) {
+          throw makeError(404, "Käyttäjää ei löytynyt.");
+        }
+        if (request.method === "POST") {
+          if (targetUserId === session.user.id) {
+            throw makeError(400, "Et voi antaa +repiä itsellesi.");
+          }
+          const input = await readJson(request);
+          if (Object.keys(input).some((key) => key !== "comment")) {
+            throw makeError(400, "Pyyntö sisältää tuntemattoman kentän.");
+          }
+          if (input.comment !== undefined && typeof input.comment !== "string") {
+            throw makeError(400, "Kommentin pitää olla tekstiä.");
+          }
+          const comment =
+            typeof input.comment === "string" ? input.comment.trim() : "";
+          if (comment.length > 120) {
+            throw makeError(400, "Kommentin enimmäispituus on 120 merkkiä.");
+          }
+          try {
+            db.prepare(
+              `INSERT INTO user_reps (id, from_user_id, to_user_id, comment, created_at)
+               VALUES (?, ?, ?, ?, ?)`,
+            ).run(
+              crypto.randomUUID(),
+              session.user.id,
+              targetUserId,
+              comment || null,
+              Date.now(),
+            );
+          } catch (error) {
+            if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
+              throw makeError(409, "Olet jo antanut tälle käyttäjälle +repin.");
+            }
+            throw error;
+          }
+          sendJson(response, 201, {
+            ok: true,
+            ...getRepStats(targetUserId, session.user.id),
+          });
+          return true;
+        }
+        db.prepare(
+          "DELETE FROM user_reps WHERE from_user_id = ? AND to_user_id = ?",
+        ).run(session.user.id, targetUserId);
+        sendJson(response, 200, {
+          ok: true,
+          ...getRepStats(targetUserId, session.user.id),
+        });
+        return true;
+      }
       if (pathname === "/api/auth/me" && request.method === "GET") {
         const session = getSession(request);
         sendJson(response, 200, {
           authenticated: Boolean(session),
-          user: session?.user || null,
+          user: session
+            ? { ...session.user, ...getRepStats(session.user.id, session.user.id) }
+            : null,
           steamEnabled,
           faceit_sync_enabled: faceitSyncEnabled,
         });
@@ -779,7 +1108,9 @@ export function createAuthService({
         const updatedUser = db
           .prepare("SELECT * FROM users WHERE id = ?")
           .get(session.user.id);
-        sendJson(response, 200, { user: safeUser(updatedUser) });
+        sendJson(response, 200, {
+          user: profileUser(updatedUser, session.user.id),
+        });
         return true;
       }
       if (pathname === "/api/profile/faceit-sync") {
@@ -893,7 +1224,9 @@ export function createAuthService({
         const updatedUser = db
           .prepare("SELECT * FROM users WHERE id = ?")
           .get(session.user.id);
-        sendJson(response, 200, { user: safeUser(updatedUser) });
+        sendJson(response, 200, {
+          user: profileUser(updatedUser, session.user.id),
+        });
         return true;
       }
       if (pathname === "/api/auth/steam/callback" && request.method === "GET") {
@@ -901,17 +1234,15 @@ export function createAuthService({
         return true;
       }
       if (pathname === "/api/auth/steam" && request.method === "GET") {
-        if (!steamEnabled || !publicBaseUrl) {
+        if (!steamEnabled) {
           sendJson(response, 404, { error: "Steam-linkitys ei ole käytössä." });
           return true;
         }
         const session = getSession(request);
-        if (!session) {
-          redirectToAuth(response, "steam_error", "login_required");
-          return true;
-        }
         if (!consumeRateLimit(request, response)) return true;
-        const destination = createSteamLink(session);
+        const destination = session
+          ? createSteamLink(session)
+          : createSteamLogin(response);
         response.writeHead(303, {
           "Cache-Control": "no-store",
           Location: destination,
@@ -956,7 +1287,9 @@ export function createAuthService({
       const user = isRegistration
         ? await register(input, response)
         : await login(input, response);
-      sendJson(response, isRegistration ? 201 : 200, { user });
+      sendJson(response, isRegistration ? 201 : 200, {
+        user: { ...user, ...getRepStats(user.id, user.id) },
+      });
       return true;
     } catch (error) {
       if (error.status) {

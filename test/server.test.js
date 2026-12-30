@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { WebSocket } from "ws";
 import Database from "better-sqlite3";
+import { createAuthService } from "../auth.js";
 
 const serverPath = fileURLToPath(new URL("../server.js", import.meta.url));
 
@@ -95,6 +96,86 @@ function startServer(port, extraEnv = {}) {
       ...extraEnv,
     },
     stdio: ["ignore", "ignore", "pipe"],
+  });
+}
+
+function mockRequest(url, { method = "GET", headers = {}, body = "" } = {}) {
+  return {
+    url,
+    method,
+    headers,
+    socket: { remoteAddress: "127.0.0.1" },
+    async *[Symbol.asyncIterator]() {
+      if (body) yield Buffer.from(body);
+    },
+  };
+}
+
+function mockResponse() {
+  const headers = new Map();
+  return {
+    headers,
+    statusCode: 0,
+    body: "",
+    setHeader(name, value) {
+      headers.set(name.toLowerCase(), value);
+    },
+    getHeader(name) {
+      return headers.get(name.toLowerCase());
+    },
+    writeHead(status, values = {}) {
+      this.statusCode = status;
+      for (const [name, value] of Object.entries(values)) this.setHeader(name, value);
+    },
+    end(body = "") {
+      this.body = body;
+    },
+  };
+}
+
+async function callAuth(auth, url, options = {}) {
+  const request = mockRequest(url, options);
+  const response = mockResponse();
+  const handled = await auth.handleRequest(
+    request,
+    response,
+    new URL(url, "https://matsikannu-server.example"),
+  );
+  assert.equal(handled, true);
+  return response;
+}
+
+function cookieFrom(response, name) {
+  const setCookies = response.getHeader("set-cookie");
+  const values = Array.isArray(setCookies) ? setCookies : [setCookies];
+  const cookie = values.find((value) => value?.startsWith(`${name}=`));
+  assert.ok(cookie, `Expected ${name} cookie`);
+  return cookie.split(";", 1)[0];
+}
+
+async function completeSteamOpenId(auth, startResponse, steamId, cookie) {
+  const providerUrl = new URL(startResponse.getHeader("location"));
+  const returnTo = new URL(providerUrl.searchParams.get("openid.return_to"));
+  const callback = new URL(returnTo);
+  const nonce = `${new Date().toISOString().replace(/\.\d{3}Z$/, "Z")}steam-test`;
+  const claimedId = `https://steamcommunity.com/openid/id/${steamId}`;
+  const assertions = {
+    "openid.ns": "http://specs.openid.net/auth/2.0",
+    "openid.mode": "id_res",
+    "openid.op_endpoint": "https://steamcommunity.com/openid/login",
+    "openid.claimed_id": claimedId,
+    "openid.identity": claimedId,
+    "openid.return_to": returnTo.toString(),
+    "openid.response_nonce": nonce,
+    "openid.signed":
+      "op_endpoint,claimed_id,identity,return_to,response_nonce",
+    "openid.sig": "mock-signature",
+  };
+  for (const [key, value] of Object.entries(assertions)) {
+    callback.searchParams.set(key, value);
+  }
+  return callAuth(auth, `${callback.pathname}${callback.search}`, {
+    headers: cookie ? { cookie } : {},
   });
 }
 
@@ -479,6 +560,8 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
         faceit_player_id: null,
         rank_source: null,
         faceit_synced_at: null,
+        rep_count: 0,
+        viewer_has_repped: false,
       },
       steamEnabled: false,
       faceit_sync_enabled: false,
@@ -700,6 +783,302 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
     for (const client of clients) client.socket.close();
     await stopServer(server);
     await rm(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("+rep routes require accounts, prevent duplicates and self-reps, and rank leaderboard", { timeout: 30000 }, async () => {
+  const port = await getAvailablePort();
+  const dataDirectory = await mkdtemp(path.join(os.tmpdir(), "matsikannu-reps-"));
+  const databasePath = path.join(dataDirectory, "accounts.sqlite");
+  const server = startServer(port, { AUTH_STORE_PATH: databasePath });
+
+  try {
+    await waitForAuthApi(port, server);
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const origin = "http://localhost:5173";
+    const register = async (username) => {
+      const response = await fetch(`${baseUrl}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username,
+          password: "correct horse battery staple",
+        }),
+      });
+      assert.equal(response.status, 201);
+      return {
+        user: (await response.json()).user,
+        cookie: response.headers.get("set-cookie").split(";", 1)[0],
+      };
+    };
+    const [samu, jere, allu] = await Promise.all([
+      register("samu"),
+      register("jere"),
+      register("allu"),
+    ]);
+    const emptyLeaderboard = await fetch(`${baseUrl}/api/leaderboard`);
+    assert.deepEqual((await emptyLeaderboard.json()).players, []);
+    const sendRep = (user, targetId, method = "POST", body, requestOrigin = origin) =>
+      fetch(`${baseUrl}/api/users/${encodeURIComponent(targetId)}/rep`, {
+        method,
+        headers: {
+          Cookie: user?.cookie || "",
+          Origin: requestOrigin,
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+
+    const repPreflight = await fetch(
+      `${baseUrl}/api/users/${encodeURIComponent(jere.user.id)}/rep`,
+      {
+        method: "OPTIONS",
+        headers: {
+          Origin: origin,
+          "Access-Control-Request-Method": "DELETE",
+        },
+      },
+    );
+    assert.equal(repPreflight.status, 204);
+    assert.match(
+      repPreflight.headers.get("access-control-allow-methods"),
+      /DELETE/,
+    );
+    assert.equal(
+      (await sendRep(samu, jere.user.id, "POST", {}, "https://attacker.example"))
+        .status,
+      403,
+      "rep mutations reject a foreign web origin",
+    );
+    assert.equal((await sendRep(null, jere.user.id)).status, 401);
+    assert.equal((await sendRep(samu, samu.user.id)).status, 400);
+    assert.equal(
+      (await sendRep(samu, jere.user.id, "POST", { comment: "x".repeat(121) }))
+        .status,
+      400,
+    );
+
+    const firstRep = await sendRep(samu, jere.user.id, "POST", {
+      comment: "Hyvä pelikaveri",
+    });
+    assert.equal(firstRep.status, 201);
+    assert.deepEqual(await firstRep.json(), {
+      ok: true,
+      rep_count: 1,
+      viewer_has_repped: true,
+    });
+    assert.equal((await sendRep(samu, jere.user.id)).status, 409);
+    assert.equal((await sendRep(allu, jere.user.id)).status, 201);
+    assert.equal((await sendRep(allu, samu.user.id)).status, 201);
+
+    const leaderboardResponse = await fetch(
+      `${baseUrl}/api/leaderboard?limit=2`,
+      { headers: { Cookie: allu.cookie } },
+    );
+    assert.equal(leaderboardResponse.status, 200);
+    const leaderboard = (await leaderboardResponse.json()).players;
+    assert.deepEqual(
+      leaderboard.map(({ id, rep_count, viewer_has_repped }) => ({
+        id,
+        rep_count,
+        viewer_has_repped,
+      })),
+      [
+        { id: jere.user.id, rep_count: 2, viewer_has_repped: true },
+        { id: samu.user.id, rep_count: 1, viewer_has_repped: true },
+      ],
+    );
+
+    const profileResponse = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: jere.cookie },
+    });
+    const profile = (await profileResponse.json()).user;
+    assert.equal(profile.rep_count, 2);
+    assert.equal(profile.viewer_has_repped, false);
+
+    const removeRep = await sendRep(samu, jere.user.id, "DELETE");
+    assert.equal(removeRep.status, 200);
+    assert.deepEqual(await removeRep.json(), {
+      ok: true,
+      rep_count: 1,
+      viewer_has_repped: false,
+    });
+
+    const database = new Database(databasePath);
+    const repSchema = database
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'user_reps'")
+      .get().sql;
+    const repIndex = database
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+      .get("idx_user_reps_to_user");
+    assert.match(repSchema, /UNIQUE\s*\(from_user_id,\s*to_user_id\)/i);
+    assert.ok(repIndex);
+    database.close();
+  } finally {
+    await stopServer(server);
+    await rm(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("Steam OpenID supports new accounts, login, and linking only when configured", { timeout: 30000 }, async () => {
+  const disabledAuth = createAuthService({
+    env: {
+      NODE_ENV: "test",
+      SESSION_SECRET: "test-session-secret-012345678901234567890",
+      AUTH_DB_PATH: ":memory:",
+      STEAM_ENABLED: "true",
+    },
+  });
+  try {
+    const disabledMe = await callAuth(disabledAuth, "/api/auth/me");
+    assert.equal(JSON.parse(disabledMe.body).steamEnabled, false);
+    const disabledStart = await callAuth(disabledAuth, "/api/auth/steam");
+    assert.equal(disabledStart.statusCode, 404);
+  } finally {
+    disabledAuth.close();
+  }
+
+  const keylessAuth = createAuthService({
+    env: {
+      NODE_ENV: "test",
+      SESSION_SECRET: "test-session-secret-012345678901234567890",
+      AUTH_DB_PATH: ":memory:",
+      COOKIE_SECURE: "false",
+      STEAM_ENABLED: "true",
+      STEAM_REALM: "https://matsikannu-server.example/",
+      STEAM_RETURN_URL:
+        "https://matsikannu-server.example/api/auth/steam/callback",
+    },
+  });
+  try {
+    const keylessMe = await callAuth(keylessAuth, "/api/auth/me");
+    assert.equal(JSON.parse(keylessMe.body).steamEnabled, true);
+    assert.equal(
+      (await callAuth(keylessAuth, "/api/auth/steam")).statusCode,
+      303,
+    );
+  } finally {
+    keylessAuth.close();
+  }
+
+  const steamApiKey = "steam-test-api-key";
+  const auth = createAuthService({
+    env: {
+      NODE_ENV: "test",
+      SESSION_SECRET: "test-session-secret-012345678901234567890",
+      AUTH_DB_PATH: ":memory:",
+      WEB_ORIGIN: "https://web.example",
+      COOKIE_SECURE: "false",
+      STEAM_ENABLED: "true",
+      STEAM_REALM: "https://matsikannu-server.example/",
+      STEAM_RETURN_URL:
+        "https://matsikannu-server.example/api/auth/steam/callback",
+      STEAM_API_KEY: steamApiKey,
+    },
+    fetchImpl: async (input, options = {}) => {
+      const url = new URL(input);
+      if (url.hostname === "steamcommunity.com") {
+        assert.match(String(options.body), /openid.mode=check_authentication/);
+        return { ok: true, text: async () => "is_valid:true\n" };
+      }
+      if (url.pathname === "/ISteamUser/GetPlayerSummaries/v2/") {
+        assert.equal(url.searchParams.get("key"), steamApiKey);
+        return {
+          ok: true,
+          json: async () => ({
+            response: { players: [{ personaname: "Steam Test Player" }] },
+          }),
+        };
+      }
+      throw new Error(`Unexpected mock upstream ${url.origin}${url.pathname}`);
+    },
+  });
+
+  try {
+    const initialMe = await callAuth(auth, "/api/auth/me");
+    assert.equal(JSON.parse(initialMe.body).steamEnabled, true);
+
+    const steamId = "76561198000000001";
+    const steamStart = await callAuth(auth, "/api/auth/steam");
+    assert.equal(steamStart.statusCode, 303);
+    const stateCookie = cookieFrom(steamStart, "matsi_steam_login");
+    const invalidCsrfCallback = await completeSteamOpenId(auth, steamStart, steamId);
+    assert.match(
+      new URL(invalidCsrfCallback.getHeader("location")).search,
+      /steam_error=session_expired/,
+    );
+
+    const createdResponse = await completeSteamOpenId(
+      auth,
+      steamStart,
+      steamId,
+      stateCookie,
+    );
+    assert.match(
+      new URL(createdResponse.getHeader("location")).search,
+      /steam=created/,
+    );
+    const createdSession = cookieFrom(createdResponse, "matsi_session");
+    assert.ok(
+      (createdResponse.getHeader("set-cookie") || [])
+        .toString()
+        .includes("matsi_steam_login=;"),
+    );
+    const createdMe = await callAuth(auth, "/api/auth/me", {
+      headers: { cookie: createdSession },
+    });
+    const createdUser = JSON.parse(createdMe.body).user;
+    assert.match(createdUser.username, /^steam_\d{8}(?:_\d+)?$/);
+    assert.equal(createdUser.steamId, steamId);
+    assert.equal(createdUser.steamPersona, "Steam Test Player");
+
+    const loginStart = await callAuth(auth, "/api/auth/steam");
+    const loginResponse = await completeSteamOpenId(
+      auth,
+      loginStart,
+      steamId,
+      cookieFrom(loginStart, "matsi_steam_login"),
+    );
+    assert.match(new URL(loginResponse.getHeader("location")).search, /steam=logged_in/);
+    const loggedInMe = await callAuth(auth, "/api/auth/me", {
+      headers: { cookie: cookieFrom(loginResponse, "matsi_session") },
+    });
+    assert.equal(JSON.parse(loggedInMe.body).user.id, createdUser.id);
+
+    const registration = await callAuth(auth, "/api/auth/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        username: "existinguser",
+        password: "correct horse battery staple",
+      }),
+    });
+    assert.equal(registration.statusCode, 201);
+    const existingCookie = cookieFrom(registration, "matsi_session");
+    const linkStart = await callAuth(auth, "/api/auth/steam", {
+      headers: { cookie: existingCookie },
+    });
+    assert.equal(
+      linkStart.getHeader("set-cookie"),
+      undefined,
+      "link flow does not create a guest login-state cookie",
+    );
+    const linkedResponse = await completeSteamOpenId(
+      auth,
+      linkStart,
+      "76561198000000002",
+      existingCookie,
+    );
+    assert.match(new URL(linkedResponse.getHeader("location")).search, /steam=linked/);
+    const linkedMe = await callAuth(auth, "/api/auth/me", {
+      headers: { cookie: existingCookie },
+    });
+    const linkedUser = JSON.parse(linkedMe.body).user;
+    assert.equal(linkedUser.username, "existinguser");
+    assert.equal(linkedUser.steamId, "76561198000000002");
+    assert.equal(linkedUser.steamPersona, "Steam Test Player");
+  } finally {
+    auth.close();
   }
 });
 

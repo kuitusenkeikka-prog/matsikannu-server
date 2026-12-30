@@ -61,17 +61,49 @@ Requests are rate-limited per IP and account using `AUTH_RATE_LIMIT` and
 `AUTH_RATE_WINDOW_MS`. Without the API key, manual rank editing remains
 available and the sync endpoint returns 503.
 
+## +rep and leaderboard
+
+`GET /api/leaderboard?limit=25` is public and returns up to 100 players, ranked
+by received rep count, with their saved CS2/FACEIT rank fields. Authenticated
+users can give one `+rep` to another account with
+`POST /api/users/:id/rep`; an optional `comment` is trimmed and limited to 120
+characters. Giving rep to yourself returns 400 and repeating a rep returns
+409. `DELETE /api/users/:id/rep` removes the viewer's rep. Both write routes
+require the configured web origin and the HTTP-only account session.
+
+Rep rows are stored in `user_reps`, with a unique giver/recipient pair and
+cascading account deletion. `/api/auth/me` includes the current account's
+`rep_count` and `viewer_has_repped` fields.
+
 ## Optional Steam linking
 
-Steam linking is disabled unless `STEAM_ENABLED=true`. It links Steam OpenID
-identity to an already authenticated Matsikannu account; it does not create or
-replace account permissions.
+Steam OpenID login/linking is enabled only when `STEAM_ENABLED=true` and both
+the Steam realm and callback URL are available. If either URL is missing, the
+API reports `steamEnabled: false` and the web UI hides Steam actions. An
+unauthenticated Steam visit signs in an already-linked account or creates a
+new Steam-backed account; an authenticated visit links Steam to that existing
+account without replacing its identity or permissions. New Steam accounts
+receive a generated `steam_<SteamID64 suffix>` username and can continue to
+sign in with Steam.
 
-| Variable | Required when enabling Steam | Description |
+| Variable | Required | Description |
 | --- | --- | --- |
-| `PUBLIC_BASE_URL` | Yes | Public HTTPS origin of this server, e.g. `https://matsikannu-server.onrender.com`. |
-| `STEAM_API_KEY` | No | Steam Web API key used only to look up the linked persona name. |
+| `STEAM_ENABLED` | Yes | Set to `true` to enable Steam login and linking. |
+| `STEAM_REALM` | Yes* | Public HTTPS server origin with trailing slash, e.g. `https://matsikannu-server.onrender.com/`. |
+| `STEAM_RETURN_URL` | Yes* | Exact callback URL, e.g. `https://matsikannu-server.onrender.com/api/auth/steam/callback`. It must share the realm origin. |
+| `PUBLIC_BASE_URL` | No | Legacy fallback for both realm and callback when explicit URLs are omitted. |
+| `STEAM_API_KEY` | No | Steam Web API key used only to fetch a persona name; OpenID login itself does not need it. |
 | `STEAM_API_BASE_URL` | No | HTTPS Steam API origin; defaults to `https://api.steampowered.com`. |
+
+Steam login state is one-use, expires after ten minutes, and is bound to a
+short-lived HttpOnly, SameSite=Lax cookie. The callback validates the OpenID
+provider, signed identity fields, nonce freshness, configured return URL, and
+then verifies the assertion with Steam before creating a session or changing
+an account link. `STEAM_API_KEY` may be omitted; in that case login/linking
+still works and the persona name may be unavailable.
+
+* Set both `STEAM_REALM` and `STEAM_RETURN_URL` on Render. `PUBLIC_BASE_URL`
+  remains a supported fallback for existing deployments.
 
 The registration email is optional and is not verified; it must not be treated
 as proof of identity or used for password recovery. A password reset/email
