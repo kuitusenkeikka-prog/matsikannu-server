@@ -13,7 +13,11 @@ const DEFAULT_TOPICS = new Map([
   ["#retro", "Retro & co-op – LAN-fiilis ja klassikot"],
 ]);
 
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({
+  noServer: true,
+  maxPayload: 16 * 1024,
+  perMessageDeflate: false,
+});
 const auth = createAuthService({
   onSessionRevoked(session) {
     for (const client of wss.clients) {
@@ -22,8 +26,35 @@ const auth = createAuthService({
       }
     }
   },
+  onUserCreated(user) {
+    for (const [client, meta] of clients.entries()) {
+      if (
+        !meta.userId &&
+        meta.nick.toLowerCase() === user.username.toLowerCase()
+      ) {
+        renameReservedGuest(client, meta);
+      }
+    }
+  },
 });
 const httpServer = createServer(async (request, response) => {
+  response.setHeader(
+    "Content-Security-Policy",
+    "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+  );
+  response.setHeader("X-Content-Type-Options", "nosniff");
+  response.setHeader("X-Frame-Options", "DENY");
+  response.setHeader("Referrer-Policy", "no-referrer");
+  response.setHeader(
+    "Permissions-Policy",
+    "camera=(), microphone=(), geolocation=()",
+  );
+  if (process.env.NODE_ENV === "production") {
+    response.setHeader(
+      "Strict-Transport-Security",
+      "max-age=63072000; includeSubDomains",
+    );
+  }
   const url = new URL(request.url || "/", "http://localhost");
   const origin = request.headers.origin;
   const isSteamCallback =
@@ -192,7 +223,7 @@ function broadcastRoom(room, payload) {
 }
 
 function serializePool() {
-  return matches.map(({ members, ...rest }) => ({
+  return matches.map(({ members, ownerUserId, ...rest }) => ({
     ...rest,
     members: Array.isArray(members) ? [...members] : [],
     discordUrl: typeof rest.discordUrl === "string" ? rest.discordUrl : "",
@@ -245,6 +276,44 @@ function isNickTaken(candidate, excludeWs) {
   return false;
 }
 
+function createGuestNick(excludeWs) {
+  let candidate;
+  do {
+    candidate = `vieras_${crypto.randomBytes(4).toString("hex")}`;
+  } while (
+    auth.isRegisteredUsername(candidate) ||
+    isNickTaken(candidate, excludeWs)
+  );
+  return candidate;
+}
+
+function renameReservedGuest(ws, meta) {
+  if (meta.userId || !auth.isRegisteredUsername(meta.nick)) return false;
+  const oldNick = meta.nick;
+  const nextNick = createGuestNick(ws);
+  meta.nick = nextNick;
+  let poolChanged = false;
+  for (const match of matches) {
+    if (
+      !match.ownerUserId &&
+      match.owner.toLowerCase() === oldNick.toLowerCase()
+    ) {
+      match.owner = nextNick;
+      poolChanged = true;
+    }
+    match.members = match.members.map((member) => {
+      if (member.toLowerCase() !== oldNick.toLowerCase()) return member;
+      poolChanged = true;
+      return nextNick;
+    });
+  }
+  sendJson(ws, { type: "nick_assigned", nick: nextNick });
+  postSystemMessage(meta.room, `${oldNick} vaihtoi nimimerkikseen ${nextNick}.`);
+  broadcastUserLists();
+  if (poolChanged) broadcastPool();
+  return true;
+}
+
 function postSystemMessage(room, text) {
   const sysMsg = {
     id: crypto.randomUUID(),
@@ -292,6 +361,16 @@ function handlePoolCommand(ws, current, rawText) {
   }
 
   if (lower.startsWith("!add ")) {
+    if (matches.length >= 200) {
+      sendJson(ws, {
+        type: "system",
+        room: current.room,
+        nick: "MatsiBot",
+        text: "Matsipooli on täynnä. Kokeile myöhemmin uudelleen.",
+        ts: Date.now(),
+      });
+      return true;
+    }
     const parts = text.slice(5).trim().split(/\s+/);
     const game = normalizeGame(parts[0] || "CS2");
     const rest = parts.slice(1).join(" ").trim() || "Avoin matsi";
@@ -305,6 +384,7 @@ function handlePoolCommand(ws, current, rawText) {
       players: 1,
       maxPlayers: game === "Retro" ? 4 : 5,
       owner: current.nick,
+      ownerUserId: current.userId,
       members: [current.nick],
     };
     matches.unshift(match);
@@ -418,7 +498,10 @@ function handlePoolCommand(ws, current, rawText) {
     }
 
     const target = matches[idx];
-    if (target.owner.toLowerCase() !== current.nick.toLowerCase()) {
+    const isOwner = target.ownerUserId
+      ? target.ownerUserId === current.userId
+      : target.owner.toLowerCase() === current.nick.toLowerCase();
+    if (!isOwner) {
       sendJson(ws, {
         type: "system",
         room: current.room,
@@ -442,30 +525,47 @@ function handlePoolCommand(ws, current, rawText) {
 }
 
 const RATE_WINDOW_MS = 5000;
-const RATE_MAX_EVENTS = 8;
+const RATE_MAX_EVENTS = 30;
 const clientEvents = new Map();
 
 function isRateLimited(ws) {
   const now = Date.now();
-  const timestamps = (clientEvents.get(ws) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  const previous = clientEvents.get(ws) ?? { timestamps: [], notifiedAt: 0 };
+  const timestamps = previous.timestamps.filter(
+    (timestamp) => now - timestamp < RATE_WINDOW_MS,
+  );
   if (timestamps.length >= RATE_MAX_EVENTS) {
-    clientEvents.set(ws, timestamps);
+    if (now - previous.notifiedAt >= RATE_WINDOW_MS) {
+      const current = clients.get(ws);
+      if (current) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Lähetät viestejä liian nopeasti. Odota hetki.",
+          ts: now,
+        });
+      }
+      previous.notifiedAt = now;
+    }
+    clientEvents.set(ws, { ...previous, timestamps });
     return true;
   }
   timestamps.push(now);
-  clientEvents.set(ws, timestamps);
+  clientEvents.set(ws, { ...previous, timestamps });
   return false;
 }
 
 wss.on("connection", (ws) => {
   const id = crypto.randomUUID();
-  const desiredNick = ws.authUser?.username || `vieras_${id.slice(0, 4)}`;
+  const desiredNick = ws.authUser?.username || createGuestNick(ws);
   const initialNick = isNickTaken(desiredNick)
     ? `${desiredNick.slice(0, 15)}_${id.slice(0, 4)}`
     : desiredNick;
   const meta = {
     id,
     nick: initialNick,
+    accountUsername: ws.authUser?.username || null,
     room: DEFAULT_ROOM,
     userId: ws.authUser?.id || null,
   };
@@ -503,19 +603,58 @@ wss.on("connection", (ws) => {
   sendJson(ws, { type: "pool", matches: serializePool() });
 
   ws.on("message", (raw) => {
+    const current = clients.get(ws);
+    if (!current) return;
+    renameReservedGuest(ws, current);
+    if (isRateLimited(ws)) return;
     let msg;
     try {
       msg = JSON.parse(raw.toString());
     } catch {
       return;
     }
-
-    const current = clients.get(ws);
-    if (!current) return;
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
 
     if (msg.type === "nick" && msg.nick) {
-      const requested = String(msg.nick).trim().slice(0, 20);
+      if (typeof msg.nick !== "string") return;
+      const requested = msg.nick.trim();
       if (!requested) return;
+      if (requested.length > 20) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Nimimerkki voi olla enintään 20 merkkiä.",
+          ts: Date.now(),
+        });
+        return;
+      }
+      if (!/^[A-Za-z0-9_-]{2,20}$/.test(requested)) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Nimimerkissä saa olla 2–20 kirjainta, numeroa, alaviivaa tai yhdysmerkkiä.",
+          ts: Date.now(),
+        });
+        sendJson(ws, { type: "nick_assigned", nick: current.nick });
+        return;
+      }
+
+      if (
+        auth.isRegisteredUsername(requested) &&
+        requested.toLowerCase() !== current.accountUsername?.toLowerCase()
+      ) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Nimimerkki on varattu käyttäjätilille.",
+          ts: Date.now(),
+        });
+        sendJson(ws, { type: "nick_assigned", nick: current.nick });
+        return;
+      }
 
       if (isNickTaken(requested, ws)) {
         sendJson(ws, {
@@ -531,23 +670,60 @@ wss.on("connection", (ws) => {
 
       const oldNick = current.nick;
       current.nick = requested;
+      let poolChanged = false;
+      for (const match of matches) {
+        if (match.owner.toLowerCase() === oldNick.toLowerCase()) {
+          match.owner = requested;
+          poolChanged = true;
+        }
+        match.members = match.members.map((member) => {
+          if (member.toLowerCase() !== oldNick.toLowerCase()) return member;
+          poolChanged = true;
+          return requested;
+        });
+      }
       sendJson(ws, { type: "nick_assigned", nick: current.nick });
       postSystemMessage(
         current.room,
         `${oldNick} tunnetaan nyt nimellä ${current.nick}`
       );
       broadcastUserLists();
+      if (poolChanged) broadcastPool();
       return;
     }
 
     if (msg.type === "join" && msg.room) {
-      const normalized = String(msg.room).trim().toLowerCase();
+      if (typeof msg.room !== "string") return;
+      const normalized = msg.room.trim().toLowerCase();
       const nextRoom = normalized.startsWith("#") ? normalized : `#${normalized}`;
+      if (!/^#[^\s#\u0000-\u001f\u007f]{1,32}$/u.test(nextRoom)) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Kanavan nimessä saa olla enintään 32 merkkiä ilman välilyöntejä.",
+          ts: Date.now(),
+        });
+        return;
+      }
+      if (nextRoom === current.room) return;
+      if (!roomHistory.has(nextRoom) && roomHistory.size >= 500) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Palvelin on saavuttanut kanavien enimmäismäärän.",
+          ts: Date.now(),
+        });
+        return;
+      }
+      const previousRoom = current.room;
       current.room = nextRoom;
 
       if (!roomHistory.has(nextRoom)) roomHistory.set(nextRoom, []);
       const nextTopic = getRoomTopic(nextRoom);
 
+      postSystemMessage(previousRoom, `${current.nick} poistui kanavalta.`);
       sendJson(ws, {
         type: "room_joined",
         room: nextRoom,
@@ -561,7 +737,10 @@ wss.on("connection", (ws) => {
     }
 
     if (msg.type === "topic" && typeof msg.topic === "string") {
-      const cleanTopic = msg.topic.trim().slice(0, 140);
+      const cleanTopic = msg.topic
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+        .trim()
+        .slice(0, 140);
       roomTopics.set(current.room, cleanTopic);
       broadcastRoom(current.room, {
         type: "topic",
@@ -582,19 +761,44 @@ wss.on("connection", (ws) => {
         });
         return;
       }
+      if (matches.length >= 200) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Matsipooli on täynnä. Kokeile myöhemmin uudelleen.",
+          ts: Date.now(),
+        });
+        return;
+      }
 
       const game = normalizeGame(msg.game);
       const discordUrl = normalizeDiscordUrl(msg.discordUrl);
       const voiceLabel = normalizeVoiceLabel(msg.voiceLabel);
-      const maxPlayers = Math.max(2, Math.min(16, Number(msg.maxPlayers) || 5));
+      const requestedMaxPlayers = msg.maxPlayers ?? 5;
+      if (
+        !Number.isInteger(requestedMaxPlayers) ||
+        requestedMaxPlayers < 2 ||
+        requestedMaxPlayers > 16
+      ) {
+        sendJson(ws, {
+          type: "system",
+          room: current.room,
+          nick: "MatsiBot",
+          text: "Pelaajamäärän pitää olla kokonaisluku väliltä 2–16.",
+          ts: Date.now(),
+        });
+        return;
+      }
       const match = {
         id: String(nextMatchId++),
         game,
         title: String(msg.title).trim().slice(0, 60),
         note: String(msg.note || "").trim().slice(0, 100),
         players: 1,
-        maxPlayers,
+        maxPlayers: requestedMaxPlayers,
         owner: current.nick,
+        ownerUserId: current.userId,
         members: [current.nick],
         discordUrl,
         voiceLabel,
@@ -624,7 +828,11 @@ wss.on("connection", (ws) => {
     }
 
     if (msg.type === "chat" && msg.text) {
-      const cleanText = String(msg.text).trim();
+      if (typeof msg.text !== "string") return;
+      const cleanText = msg.text
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+        .trim()
+        .slice(0, 2000);
       if (!cleanText) return;
       if (cleanText.startsWith("!") && handlePoolCommand(ws, current, cleanText)) {
         return;
@@ -643,17 +851,23 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    if (msg.type === "dm" && msg.to && msg.text) {
+    if (msg.type === "dm" && typeof msg.to === "string" && typeof msg.text === "string") {
+      const recipient = msg.to.trim();
+      const messageText = msg.text
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+        .trim()
+        .slice(0, 2000);
+      if (!recipient || recipient.length > 20 || !messageText) return;
       const targetEntry = [...clients.entries()].find(
-        ([, c]) => c.nick.toLowerCase() === String(msg.to).trim().toLowerCase()
+        ([, c]) => c.nick.toLowerCase() === recipient.toLowerCase()
       );
 
       const dmPayload = {
         type: "dm",
         id: crypto.randomUUID(),
         from: current.nick,
-        to: targetEntry ? targetEntry[1].nick : String(msg.to).trim(),
-        text: String(msg.text),
+        to: targetEntry ? targetEntry[1].nick : recipient,
+        text: messageText,
         ts: Date.now(),
       };
 
@@ -665,7 +879,7 @@ wss.on("connection", (ws) => {
           type: "system",
           room: current.room,
           nick: "MatsiBot",
-          text: `Käyttäjää "${msg.to}" ei löytynyt linjoilta.`,
+          text: `Käyttäjää "${recipient}" ei löytynyt linjoilta.`,
           ts: Date.now(),
         });
       }
@@ -683,7 +897,11 @@ wss.on("connection", (ws) => {
     if (leaving) {
       let poolChanged = false;
       for (const m of matches) {
-        if (m.owner.toLowerCase() === leaving.nick.toLowerCase()) continue;
+        if (
+          m.ownerUserId
+            ? m.ownerUserId === leaving.userId
+            : m.owner.toLowerCase() === leaving.nick.toLowerCase()
+        ) continue;
         const before = m.members.length;
         m.members = m.members.filter(
           (n) => n.toLowerCase() !== leaving.nick.toLowerCase()

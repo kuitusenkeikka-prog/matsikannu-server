@@ -40,6 +40,27 @@ The web build uses `VITE_API_URL` to select the server origin. It defaults to
 `https://matsikannu-server.onrender.com` in production. Set it before building
 if the API uses a different origin.
 
+## HTTP and WebSocket protections
+
+HTTP responses include a restrictive JSON/API CSP, `nosniff`, frame denial,
+`no-referrer`, and a restrictive Permissions Policy. Production responses also
+set HSTS. CORS allows only the configured `WEB_ORIGIN`; credentialed API
+requests must send that exact `Origin`.
+
+Browser WebSocket connections must send the configured origin. Clients without
+an `Origin` header remain accepted for non-browser IRC clients; any supplied
+origin must match `WEB_ORIGIN`. WebSocket payloads are limited to 16 KiB, and
+each connection is limited to 30 inbound events per five seconds. Room names,
+chat/DM text, and match-pool size are bounded. A guest cannot claim a registered
+account username; if an account is created while a guest holds that nick, the
+guest is reassigned a guest nick. Match ownership for account-created lobbies
+uses the authenticated account ID rather than the display nick.
+
+The same auth rate limit is applied to login, registration, Steam starts,
+profile rank/rep writes, and FACEIT sync. Set `TRUST_PROXY=true` only when the
+service is actually behind Render's trusted proxy so client-IP throttling uses
+the forwarded address.
+
 ## Optional CS2 profile ranks
 
 Authenticated profiles can save `faceitLevel` (integer 1–10), `faceitElo`

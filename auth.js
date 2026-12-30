@@ -237,6 +237,7 @@ export function createAuthService({
   env = process.env,
   fetchImpl = fetch,
   onSessionRevoked,
+  onUserCreated,
 } = {}) {
   const production = env.NODE_ENV === "production";
   const configuredSecret = env.SESSION_SECRET || "";
@@ -648,16 +649,21 @@ export function createAuthService({
       ).run(user.id, user.username, user.email, user.passwordHash, Date.now());
     } catch (error) {
       if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
-        throw makeError(409, "Käyttäjänimi tai sähköposti on jo käytössä.");
+        throw makeError(
+          409,
+          "Rekisteröinti ei onnistunut annetuilla tiedoilla. Tarkista tiedot ja yritä uudelleen.",
+        );
       }
       throw error;
     }
-    createSession(user.id, response);
-    return safeUser({
+    const createdUser = safeUser({
       id: user.id,
       username: user.username,
       email: user.email,
     });
+    onUserCreated?.(createdUser);
+    createSession(user.id, response);
+    return createdUser;
   };
 
   const createSteamDestination = (state) => {
@@ -916,6 +922,7 @@ export function createAuthService({
         return;
       }
     }
+    if (createdAccount) onUserCreated?.(safeUser(user));
     createSession(user.id, response);
     redirectToAuth(response, "steam", createdAccount ? "created" : "logged_in");
   };
@@ -1311,6 +1318,16 @@ export function createAuthService({
     },
     getWebSocketSession(request) {
       return getSession(request);
+    },
+    isRegisteredUsername(username) {
+      return (
+        typeof username === "string" &&
+        Boolean(
+          db
+            .prepare("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE")
+            .get(username),
+        )
+      );
     },
     webOrigin,
     close() {

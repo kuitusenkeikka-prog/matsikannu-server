@@ -297,6 +297,24 @@ test("pool creation and membership broadcasts preserve normalized match details"
       member.waitFor((message) => message.type === "pool"),
     ]);
 
+    const memberSawLeave = member.waitFor(
+      (message) =>
+        message.type === "system" &&
+        message.text === `${ownerNick.nick} poistui kanavalta.`,
+    );
+    const ownerJoinedRoom = owner.waitFor(
+      (message) =>
+        message.type === "room_joined" && message.room === "#test-room",
+    );
+    owner.socket.send(JSON.stringify({ type: "join", room: "#test-room" }));
+    await Promise.all([memberSawLeave, ownerJoinedRoom]);
+
+    const ownerReturned = owner.waitFor(
+      (message) => message.type === "room_joined" && message.room === "#matsi",
+    );
+    owner.socket.send(JSON.stringify({ type: "join", room: "#matsi" }));
+    await ownerReturned;
+
     const createBroadcasts = Promise.all([
       owner.waitFor((message) => message.type === "pool"),
       member.waitFor((message) => message.type === "pool"),
@@ -514,6 +532,17 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
     );
     migratedDatabase.close();
 
+    const guestSocket = await connectWithRetry(port);
+    clients.push(guestSocket);
+    let guestNick = await guestSocket.waitFor(
+      (message) => message.type === "nick_assigned",
+    );
+    guestSocket.socket.send(JSON.stringify({ type: "nick", nick: "samu" }));
+    guestNick = await guestSocket.waitFor(
+      (message) => message.type === "nick_assigned",
+    );
+    assert.equal(guestNick.nick, "samu");
+
     const password = "correct horse battery staple";
     const weakRegistration = await fetch(`${baseUrl}/api/auth/register`, {
       method: "POST",
@@ -536,6 +565,23 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
     assert.equal(registered.user.username, "samu");
     assert.equal(registered.user.email, "samu@example.test");
     assert.equal("passwordHash" in registered.user, false);
+    guestNick = await guestSocket.waitFor(
+      (message) => message.type === "nick_assigned",
+    );
+    assert.match(guestNick.nick, /^vieras_[a-f0-9]{8}$/i);
+    const duplicateRegistration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "samu",
+        email: "other@example.test",
+        password,
+      }),
+    });
+    assert.equal(duplicateRegistration.status, 409);
+    const duplicateError = (await duplicateRegistration.json()).error;
+    assert.match(duplicateError, /Rekisteröinti ei onnistunut/i);
+    assert.doesNotMatch(duplicateError, /samu|sähköposti|käyttäjänimi/i);
 
     const registerCookie = registration.headers.get("set-cookie");
     assert.match(registerCookie, /HttpOnly/i);
@@ -591,6 +637,23 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
       allowedOrigin.headers.get("access-control-allow-credentials"),
       "true",
     );
+    assert.equal(
+      allowedOrigin.headers.get("x-content-type-options"),
+      "nosniff",
+    );
+    assert.equal(
+      allowedOrigin.headers.get("referrer-policy"),
+      "no-referrer",
+    );
+    assert.equal(
+      allowedOrigin.headers.get("permissions-policy"),
+      "camera=(), microphone=(), geolocation=()",
+    );
+    assert.match(
+      allowedOrigin.headers.get("content-security-policy"),
+      /default-src 'none'/,
+    );
+    assert.equal(allowedOrigin.headers.get("x-frame-options"), "DENY");
     const profilePreflight = await fetch(`${baseUrl}/api/auth/profile/ranks`, {
       method: "OPTIONS",
       headers: {
@@ -676,6 +739,45 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
       (message) => message.type === "nick_assigned",
     );
     assert.equal(accountNick.nick, "samu");
+    await Promise.all([
+      authenticatedSocket.waitFor((message) => message.type === "pool"),
+      guestSocket.waitFor((message) => message.type === "pool"),
+    ]);
+    guestSocket.socket.send(JSON.stringify({ type: "nick", nick: "SAMU" }));
+    const reservedNick = await guestSocket.waitFor(
+      (message) =>
+        message.type === "system" &&
+        message.text.includes("varattu käyttäjätilille"),
+    );
+    assert.match(reservedNick.text, /varattu käyttäjätilille/i);
+    const retainedGuestNick = await guestSocket.waitFor(
+      (message) => message.type === "nick_assigned",
+    );
+    assert.equal(retainedGuestNick.nick, guestNick.nick);
+
+    const authenticatedPool = authenticatedSocket.waitFor(
+      (message) => message.type === "pool",
+    );
+    authenticatedSocket.socket.send(JSON.stringify({
+      type: "pool_add",
+      title: "Account-owned match",
+      game: "CS2",
+    }));
+    const accountPool = await authenticatedPool;
+    const accountMatch = accountPool.matches.find(
+      (match) => match.title === "Account-owned match",
+    );
+    assert.ok(accountMatch);
+    guestSocket.socket.send(JSON.stringify({
+      type: "pool_del",
+      id: accountMatch.id,
+    }));
+    const deniedDelete = await guestSocket.waitFor(
+      (message) =>
+        message.type === "system" &&
+        message.text.includes("Vain matsin luoja"),
+    );
+    assert.match(deniedDelete.text, /Vain matsin luoja/);
 
     const logoutClosed = new Promise((resolve) => {
       authenticatedSocket.socket.once("close", (code) => resolve(code));
@@ -783,6 +885,50 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
     for (const client of clients) client.socket.close();
     await stopServer(server);
     await rm(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("WebSocket limits message size and throttles event floods", { timeout: 15000 }, async () => {
+  const port = await getAvailablePort();
+  const server = startServer(port);
+  let client;
+  try {
+    await waitForAuthApi(port, server);
+    const rejectedOriginSocket = new WebSocket(`ws://127.0.0.1:${port}`, {
+      headers: { Origin: "https://untrusted.example" },
+    });
+    const originStatus = await new Promise((resolve, reject) => {
+      rejectedOriginSocket.once("unexpected-response", (_request, response) => {
+        response.resume();
+        resolve(response.statusCode);
+      });
+      rejectedOriginSocket.once("open", () => reject(new Error("Foreign WS origin was accepted")));
+      rejectedOriginSocket.once("error", reject);
+    });
+    assert.equal(originStatus, 403);
+    rejectedOriginSocket.close();
+
+    client = await connectWithRetry(port);
+    for (let index = 0; index < 31; index += 1) {
+      client.socket.send(JSON.stringify({ type: "chat", text: `flood-${index}` }));
+    }
+    const rateNotice = await client.waitFor(
+      (message) =>
+        message.type === "system" && message.text.includes("liian nopeasti"),
+    );
+    assert.match(rateNotice.text, /liian nopeasti/i);
+
+    const close = new Promise((resolve) => {
+      client.socket.once("close", (code) => resolve(code));
+    });
+    client.socket.send(JSON.stringify({
+      type: "chat",
+      text: "x".repeat(17 * 1024),
+    }));
+    assert.equal(await close, 1009);
+  } finally {
+    client?.socket.close();
+    await stopServer(server);
   }
 });
 
