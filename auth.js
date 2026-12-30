@@ -14,6 +14,27 @@ const PASSWORD_KEY_LENGTH = 64;
 const MAX_BODY_BYTES = 16 * 1024;
 const AUTH_RATE_WINDOW_MS = 15 * 60 * 1000;
 const DEFAULT_AUTH_RATE_LIMIT = 8;
+const DEFAULT_FACEIT_API_BASE_URL = "https://open.faceit.com/data/v4";
+const PROFILE_RANK_FIELDS = {
+  faceitLevel: {
+    column: "faceit_level",
+    min: 1,
+    max: 10,
+    label: "FACEIT-tason",
+  },
+  faceitElo: {
+    column: "faceit_elo",
+    min: 100,
+    max: 5000,
+    label: "FACEIT Elo",
+  },
+  premierRating: {
+    column: "premier_rating",
+    min: 0,
+    max: 45000,
+    label: "Premier-rating",
+  },
+};
 
 function isEnabled(value, fallback = false) {
   if (value === undefined) return fallback;
@@ -44,6 +65,14 @@ function safeUser(row) {
     email: row.email,
     steamId: row.steam_id || null,
     steamPersona: row.steam_persona || null,
+    faceitLevel: row.faceit_level ?? null,
+    faceitElo: row.faceit_elo ?? null,
+    premierRating: row.premier_rating ?? null,
+    rankUpdatedAt: row.rank_updated_at ?? null,
+    faceit_nickname: row.faceit_nickname ?? null,
+    faceit_player_id: row.faceit_player_id ?? null,
+    rank_source: row.rank_source ?? null,
+    faceit_synced_at: row.faceit_synced_at ?? null,
   };
 }
 
@@ -101,6 +130,57 @@ function validatePassword(password) {
   if (length < 12 || length > 128) {
     throw makeError(400, "Salasanan pituuden tulee olla 12–128 merkkiä.");
   }
+}
+
+function validateProfileRanks(input) {
+  const entries = Object.entries(input);
+  if (entries.length === 0) {
+    throw makeError(400, "Anna vähintään yksi CS2-taso.");
+  }
+
+  return entries.map(([field, value]) => {
+    if (!Object.hasOwn(PROFILE_RANK_FIELDS, field)) {
+      throw makeError(400, "Pyyntö sisältää tuntemattoman tasokentän.");
+    }
+    const definition = PROFILE_RANK_FIELDS[field];
+    if (
+      value !== null &&
+      (!Number.isInteger(value) || value < definition.min || value > definition.max)
+    ) {
+      throw makeError(
+        400,
+        `${definition.label} pitää olla kokonaisluku väliltä ${definition.min}–${definition.max} tai null.`,
+      );
+    }
+    return { column: definition.column, value };
+  });
+}
+
+function validateFaceitPlayer(player) {
+  const game = player?.games?.cs2;
+  if (!game) {
+    throw makeError(404, "FACEIT-CS2-profiilia ei löytynyt.");
+  }
+  if (
+    typeof player.player_id !== "string" ||
+    !player.player_id.trim() ||
+    typeof player.nickname !== "string" ||
+    !player.nickname.trim() ||
+    !Number.isInteger(game.skill_level) ||
+    game.skill_level < 1 ||
+    game.skill_level > 10 ||
+    !Number.isInteger(game.faceit_elo) ||
+    game.faceit_elo < 100 ||
+    game.faceit_elo > 5000
+  ) {
+    throw makeError(502, "FACEIT API palautti virheelliset CS2-tiedot.");
+  }
+  return {
+    playerId: player.player_id.trim(),
+    nickname: player.nickname.trim(),
+    level: game.skill_level,
+    elo: game.faceit_elo,
+  };
 }
 
 async function hashPassword(password) {
@@ -219,6 +299,24 @@ export function createAuthService({
   ) {
     throw new Error("STEAM_API_BASE_URL must be an HTTPS origin without a path.");
   }
+  const faceitApiKey = (env.FACEIT_API_KEY || "").trim();
+  const faceitApiUrl = new URL(
+    env.FACEIT_API_BASE_URL || DEFAULT_FACEIT_API_BASE_URL,
+  );
+  if (
+    !["http:", "https:"].includes(faceitApiUrl.protocol) ||
+    (production && faceitApiUrl.protocol !== "https:") ||
+    faceitApiUrl.username ||
+    faceitApiUrl.password ||
+    faceitApiUrl.search ||
+    faceitApiUrl.hash
+  ) {
+    throw new Error(
+      "FACEIT_API_BASE_URL must use HTTPS in production and must not contain credentials, a query, or a fragment.",
+    );
+  }
+  const faceitApiBaseUrl = faceitApiUrl.toString().replace(/\/+$/, "");
+  const faceitSyncEnabled = Boolean(faceitApiKey);
   const trustProxy = isEnabled(env.TRUST_PROXY);
   const rateLimit = Math.max(
     1,
@@ -243,6 +341,16 @@ export function createAuthService({
       password_hash TEXT NOT NULL,
       steam_id TEXT UNIQUE,
       steam_persona TEXT,
+      faceit_level INTEGER,
+      faceit_elo INTEGER,
+      premier_rating INTEGER,
+      rank_updated_at INTEGER,
+      faceit_nickname TEXT,
+      faceit_player_id TEXT,
+      rank_source TEXT CHECK (
+        rank_source IS NULL OR rank_source IN ('manual', 'faceit_api')
+      ),
+      faceit_synced_at INTEGER,
       created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS sessions (
@@ -259,6 +367,29 @@ export function createAuthService({
       expires_at INTEGER NOT NULL
     );
   `);
+  const userColumns = new Set(
+    db.pragma("table_info(users)").map((column) => column.name),
+  );
+  for (const column of [
+    "faceit_level",
+    "faceit_elo",
+    "premier_rating",
+    "rank_updated_at",
+    "faceit_nickname",
+    "faceit_player_id",
+    "rank_source",
+    "faceit_synced_at",
+  ]) {
+    if (!userColumns.has(column)) {
+      const type =
+        column === "faceit_nickname" || column === "faceit_player_id"
+          ? "TEXT"
+          : column === "rank_source"
+            ? "TEXT CHECK (rank_source IS NULL OR rank_source IN ('manual', 'faceit_api'))"
+            : "INTEGER";
+      db.exec(`ALTER TABLE users ADD COLUMN ${column} ${type}`);
+    }
+  }
   db.pragma("foreign_keys = ON");
 
   const tokenHash = (token) =>
@@ -323,15 +454,25 @@ export function createAuthService({
     response.end();
   };
 
-  const consumeRateLimit = (request, response) => {
+  const consumeRateLimit = (request, response, userId) => {
     const address = getClientAddress(request, trustProxy);
     const pathname = new URL(request.url || "/", "http://localhost").pathname;
-    const key = `${address}:${pathname}`;
+    const keys = [`${address}:${pathname}`];
+    if (userId) keys.push(`user:${userId}:${pathname}`);
     const now = Date.now();
-    const previous = (rateLimits.get(key) || []).filter(
-      (timestamp) => now - timestamp < rateWindowMs,
+    const previousByKey = new Map(
+      keys.map((key) => [
+        key,
+        (rateLimits.get(key) || []).filter(
+          (timestamp) => now - timestamp < rateWindowMs,
+        ),
+      ]),
     );
-    if (previous.length >= rateLimit) {
+    const limitedKey = keys.find(
+      (key) => previousByKey.get(key).length >= rateLimit,
+    );
+    if (limitedKey) {
+      const previous = previousByKey.get(limitedKey);
       const retryAfter = Math.max(
         1,
         Math.ceil((previous[0] + rateWindowMs - now) / 1000),
@@ -342,7 +483,7 @@ export function createAuthService({
         { error: "Liian monta yritystä. Yritä myöhemmin uudelleen." },
         { "Retry-After": String(retryAfter) },
       );
-      rateLimits.set(key, previous);
+      rateLimits.set(limitedKey, previous);
       return false;
     }
     if (rateLimits.size >= 10_000) {
@@ -355,8 +496,11 @@ export function createAuthService({
         rateLimits.delete(rateLimits.keys().next().value);
       }
     }
-    previous.push(now);
-    rateLimits.set(key, previous);
+    for (const key of keys) {
+      const previous = previousByKey.get(key);
+      previous.push(now);
+      rateLimits.set(key, previous);
+    }
     return true;
   };
 
@@ -583,7 +727,12 @@ export function createAuthService({
   };
 
   const handleRequest = async (request, response, url) => {
-    if (!url.pathname.startsWith("/api/auth/")) return false;
+    if (
+      !url.pathname.startsWith("/api/auth/") &&
+      url.pathname !== "/api/profile/faceit-sync"
+    ) {
+      return false;
+    }
     try {
       const { pathname } = url;
       if (pathname === "/api/auth/me" && request.method === "GET") {
@@ -592,7 +741,159 @@ export function createAuthService({
           authenticated: Boolean(session),
           user: session?.user || null,
           steamEnabled,
+          faceit_sync_enabled: faceitSyncEnabled,
         });
+        return true;
+      }
+      if (pathname === "/api/auth/profile/ranks") {
+        if (request.method !== "PATCH") {
+          sendJson(
+            response,
+            405,
+            { error: "HTTP-metodia ei tueta." },
+            { Allow: "PATCH" },
+          );
+          return true;
+        }
+        if (request.headers.origin !== webOrigin) {
+          sendJson(response, 403, { error: "Origin is not allowed." });
+          return true;
+        }
+        const session = getSession(request);
+        if (!session) {
+          sendJson(response, 401, { error: "Kirjaudu sisään muokataksesi profiilia." });
+          return true;
+        }
+
+        const input = await readJson(request);
+        const updates = validateProfileRanks(input);
+        const assignments = updates.map(({ column }) => `${column} = ?`);
+        db.prepare(
+          `UPDATE users
+           SET ${assignments.join(", ")},
+               rank_source = 'manual',
+               faceit_synced_at = NULL,
+               rank_updated_at = ?
+           WHERE id = ?`,
+        ).run(...updates.map(({ value }) => value), Date.now(), session.user.id);
+        const updatedUser = db
+          .prepare("SELECT * FROM users WHERE id = ?")
+          .get(session.user.id);
+        sendJson(response, 200, { user: safeUser(updatedUser) });
+        return true;
+      }
+      if (pathname === "/api/profile/faceit-sync") {
+        if (request.method !== "POST") {
+          sendJson(
+            response,
+            405,
+            { error: "HTTP-metodia ei tueta." },
+            { Allow: "POST" },
+          );
+          return true;
+        }
+        if (request.headers.origin !== webOrigin) {
+          sendJson(response, 403, { error: "Origin is not allowed." });
+          return true;
+        }
+        const session = getSession(request);
+        if (!session) {
+          sendJson(response, 401, { error: "Kirjaudu sisään FACEIT-synkronointia varten." });
+          return true;
+        }
+        if (!faceitSyncEnabled) {
+          sendJson(
+            response,
+            503,
+            {
+              error:
+                "FACEIT API -synkronointi ei ole käytössä tällä palvelimella. Voit silti tallentaa tasot käsin.",
+            },
+          );
+          return true;
+        }
+
+        const input = await readJson(request);
+        if (Object.keys(input).some((key) => key !== "nickname")) {
+          throw makeError(400, "Pyyntö sisältää tuntemattoman kentän.");
+        }
+        if (input.nickname !== undefined && typeof input.nickname !== "string") {
+          throw makeError(400, "FACEIT-nimimerkin pitää olla tekstiä.");
+        }
+        const nickname = typeof input.nickname === "string" ? input.nickname.trim() : "";
+        if (nickname.length > 50) {
+          throw makeError(400, "FACEIT-nimimerkki on liian pitkä.");
+        }
+        const steamId = session.user.steamId;
+        if (!nickname && !steamId) {
+          throw makeError(
+            400,
+            "Anna FACEIT-nimimerkki tai liitä Steam-tili FACEIT-hakua varten.",
+          );
+        }
+        if (!consumeRateLimit(request, response, session.user.id)) return true;
+
+        const playerUrl = new URL(`${faceitApiBaseUrl}/players`);
+        if (nickname) {
+          playerUrl.searchParams.set("nickname", nickname);
+        } else {
+          playerUrl.searchParams.set("game", "cs2");
+          playerUrl.searchParams.set("game_player_id", steamId);
+        }
+
+        let playerResponse;
+        try {
+          playerResponse = await fetchImpl(playerUrl, {
+            headers: {
+              Accept: "application/json",
+              Authorization: `Bearer ${faceitApiKey}`,
+            },
+            signal: AbortSignal.timeout(10_000),
+          });
+        } catch {
+          throw makeError(502, "FACEIT API -palveluun ei saatu yhteyttä.");
+        }
+        if (playerResponse.status === 404) {
+          throw makeError(404, "FACEIT-pelaajaa ei löytynyt.");
+        }
+        if (playerResponse.status === 429) {
+          throw makeError(429, "FACEIT API rajoitti pyyntöjä. Yritä myöhemmin uudelleen.");
+        }
+        if (!playerResponse.ok) {
+          throw makeError(502, "FACEIT API -palvelu ei hyväksynyt pyyntöä.");
+        }
+
+        let player;
+        try {
+          player = await playerResponse.json();
+        } catch {
+          throw makeError(502, "FACEIT API palautti virheellisen vastauksen.");
+        }
+        const faceitProfile = validateFaceitPlayer(player);
+        const syncedAt = Date.now();
+        db.prepare(
+          `UPDATE users
+           SET faceit_level = ?,
+               faceit_elo = ?,
+               faceit_nickname = ?,
+               faceit_player_id = ?,
+               rank_source = 'faceit_api',
+               faceit_synced_at = ?,
+               rank_updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          faceitProfile.level,
+          faceitProfile.elo,
+          faceitProfile.nickname,
+          faceitProfile.playerId,
+          syncedAt,
+          syncedAt,
+          session.user.id,
+        );
+        const updatedUser = db
+          .prepare("SELECT * FROM users WHERE id = ?")
+          .get(session.user.id);
+        sendJson(response, 200, { user: safeUser(updatedUser) });
         return true;
       }
       if (pathname === "/api/auth/steam/callback" && request.method === "GET") {

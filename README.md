@@ -41,6 +41,26 @@ The web build uses `VITE_API_URL` to select the server origin. It defaults to
 `https://matsikannu-server.onrender.com` in production. Set it before building
 if the API uses a different origin.
 
+## Optional CS2 profile ranks
+
+Authenticated profiles can save `faceitLevel` (integer 1–10), `faceitElo`
+(integer 100–5000), and `premierRating` (integer 0–45000). Send a same-origin
+`PATCH /api/auth/profile/ranks` with the session cookie and a JSON object
+containing one or more of those fields. A field may be `null` to clear it;
+omitted fields are unchanged. `GET /api/auth/me` returns the saved values and
+`rankUpdatedAt` (Unix time in milliseconds), or `null` before the first update.
+
+## FACEIT Data API sync
+
+Set `FACEIT_API_KEY` as a server-only Render secret to enable verified CS2
+rank sync. `FACEIT_API_BASE_URL` is optional and defaults to
+`https://open.faceit.com/data/v4`; production URLs must use HTTPS. The
+authenticated, same-origin `POST /api/profile/faceit-sync` accepts an optional
+`nickname`. With no nickname it looks up the account's linked SteamID64.
+Requests are rate-limited per IP and account using `AUTH_RATE_LIMIT` and
+`AUTH_RATE_WINDOW_MS`. Without the API key, manual rank editing remains
+available and the sync endpoint returns 503.
+
 ## Optional Steam linking
 
 Steam linking is disabled unless `STEAM_ENABLED=true`. It links Steam OpenID

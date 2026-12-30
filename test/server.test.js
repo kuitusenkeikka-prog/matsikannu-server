@@ -4,9 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { WebSocket } from "ws";
+import Database from "better-sqlite3";
 
 const serverPath = fileURLToPath(new URL("../server.js", import.meta.url));
 
@@ -88,6 +90,8 @@ function startServer(port, extraEnv = {}) {
       SESSION_SECRET: "test-session-secret-012345678901234567890",
       AUTH_DB_PATH: ":memory:",
       COOKIE_SECURE: "false",
+      FACEIT_API_KEY: "",
+      FACEIT_API_BASE_URL: "https://open.faceit.com/data/v4",
       ...extraEnv,
     },
     stdio: ["ignore", "ignore", "pipe"],
@@ -105,6 +109,60 @@ async function stopServer(server) {
   });
   server.kill();
   await exited;
+}
+
+async function startFaceitMock(port) {
+  const requests = [];
+  const server = createHttpServer((request, response) => {
+    const url = new URL(request.url, "http://localhost");
+    requests.push({
+      pathname: url.pathname,
+      searchParams: url.searchParams,
+      authorization: request.headers.authorization,
+    });
+    const nickname = url.searchParams.get("nickname");
+    if (nickname === "missing") {
+      response.writeHead(404);
+      response.end();
+      return;
+    }
+    if (nickname === "upstream-error") {
+      response.writeHead(500);
+      response.end("private upstream error");
+      return;
+    }
+    if (nickname === "upstream-rate") {
+      response.writeHead(429);
+      response.end();
+      return;
+    }
+
+    const player = url.searchParams.has("game_player_id")
+      ? {
+          player_id: "steam-faceit-player",
+          nickname: "SteamLinkedPlayer",
+          games: { cs2: { skill_level: 10, faceit_elo: 3000 } },
+        }
+      : {
+          player_id: "nickname-faceit-player",
+          nickname: "VerifiedPlayer",
+          games: { cs2: { skill_level: 8, faceit_elo: 2400 } },
+        };
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify(player));
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", resolve);
+  });
+  return { server, requests };
+}
+
+async function stopHttpServer(server) {
+  await new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections?.();
+  });
 }
 
 async function waitForAuthApi(port, server) {
@@ -327,12 +385,54 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
   const port = await getAvailablePort();
   const dataDirectory = await mkdtemp(path.join(os.tmpdir(), "matsikannu-auth-"));
   const databasePath = path.join(dataDirectory, "accounts.sqlite");
+  const legacyDatabase = new Database(databasePath);
+  legacyDatabase.exec(`
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      email TEXT COLLATE NOCASE UNIQUE,
+      password_hash TEXT NOT NULL,
+      steam_id TEXT UNIQUE,
+      steam_persona TEXT,
+      faceit_level INTEGER,
+      faceit_elo INTEGER,
+      premier_rating INTEGER,
+      rank_updated_at INTEGER,
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO users (id, username, email, password_hash, created_at)
+    VALUES ('legacy-user', 'legacy', 'legacy@example.test', 'legacy-hash', 1);
+  `);
+  legacyDatabase.close();
   let server = startServer(port, { AUTH_STORE_PATH: databasePath });
   const clients = [];
 
   try {
     await waitForAuthApi(port, server);
     const baseUrl = `http://127.0.0.1:${port}`;
+    const migratedDatabase = new Database(databasePath);
+    const migratedColumns = new Set(
+      migratedDatabase.pragma("table_info(users)").map((column) => column.name),
+    );
+    for (const column of [
+      "faceit_level",
+      "faceit_elo",
+      "premier_rating",
+      "rank_updated_at",
+      "faceit_nickname",
+      "faceit_player_id",
+      "rank_source",
+      "faceit_synced_at",
+    ]) {
+      assert.equal(migratedColumns.has(column), true);
+    }
+    assert.equal(
+      migratedDatabase.prepare("SELECT username FROM users WHERE id = ?").get("legacy-user")
+        .username,
+      "legacy",
+    );
+    migratedDatabase.close();
+
     const password = "correct horse battery staple";
     const weakRegistration = await fetch(`${baseUrl}/api/auth/register`, {
       method: "POST",
@@ -371,9 +471,32 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
         email: "samu@example.test",
         steamId: null,
         steamPersona: null,
+        faceitLevel: null,
+        faceitElo: null,
+        premierRating: null,
+        rankUpdatedAt: null,
+        faceit_nickname: null,
+        faceit_player_id: null,
+        rank_source: null,
+        faceit_synced_at: null,
       },
       steamEnabled: false,
+      faceit_sync_enabled: false,
     });
+    const disabledFaceitSync = await fetch(
+      `${baseUrl}/api/profile/faceit-sync`,
+      {
+        method: "POST",
+        headers: {
+          Cookie: registerToken,
+          Origin: "http://localhost:5173",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({}),
+      },
+    );
+    assert.equal(disabledFaceitSync.status, 503);
+    assert.match((await disabledFaceitSync.json()).error, /ei ole käytössä tällä palvelimella/i);
     const allowedOrigin = await fetch(`${baseUrl}/api/auth/me`, {
       headers: { Origin: "http://localhost:5173" },
     });
@@ -385,6 +508,82 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
       allowedOrigin.headers.get("access-control-allow-credentials"),
       "true",
     );
+    const profilePreflight = await fetch(`${baseUrl}/api/auth/profile/ranks`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "http://localhost:5173",
+        "Access-Control-Request-Method": "PATCH",
+      },
+    });
+    assert.match(
+      profilePreflight.headers.get("access-control-allow-methods"),
+      /PATCH/,
+    );
+
+    const profileEndpoint = `${baseUrl}/api/auth/profile/ranks`;
+    const rankHeaders = {
+      Cookie: registerToken,
+      Origin: "http://localhost:5173",
+      "Content-Type": "application/json",
+    };
+    const unauthenticatedRanks = await fetch(profileEndpoint, {
+      method: "PATCH",
+      headers: {
+        Origin: "http://localhost:5173",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ faceitLevel: 5 }),
+    });
+    assert.equal(unauthenticatedRanks.status, 401);
+    const missingOrigin = await fetch(profileEndpoint, {
+      method: "PATCH",
+      headers: {
+        Cookie: registerToken,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ faceitLevel: 5 }),
+    });
+    assert.equal(missingOrigin.status, 403);
+
+    for (const invalidRanks of [
+      { faceitLevel: 0 },
+      { faceitLevel: 11 },
+      { faceitLevel: 10.5 },
+      { faceitElo: 99 },
+      { faceitElo: 5001 },
+      { faceitElo: "2500" },
+      { premierRating: -1 },
+      { premierRating: 45001 },
+      { extra: 1 },
+      {},
+    ]) {
+      const invalidResponse = await fetch(profileEndpoint, {
+        method: "PATCH",
+        headers: rankHeaders,
+        body: JSON.stringify(invalidRanks),
+      });
+      assert.equal(invalidResponse.status, 400, JSON.stringify(invalidRanks));
+      assert.equal(typeof (await invalidResponse.json()).error, "string");
+    }
+    const clearRanks = await fetch(profileEndpoint, {
+      method: "PATCH",
+      headers: rankHeaders,
+      body: JSON.stringify({ faceitLevel: null, faceitElo: null, premierRating: null }),
+    });
+    assert.equal(clearRanks.status, 200);
+    const rankUpdate = await fetch(profileEndpoint, {
+      method: "PATCH",
+      headers: rankHeaders,
+      body: JSON.stringify({ faceitLevel: 10, faceitElo: 5000, premierRating: 45000 }),
+    });
+    assert.equal(rankUpdate.status, 200);
+    const savedRanks = (await rankUpdate.json()).user;
+    assert.equal(savedRanks.faceitLevel, 10);
+    assert.equal(savedRanks.faceitElo, 5000);
+    assert.equal(savedRanks.premierRating, 45000);
+    assert.equal(Number.isInteger(savedRanks.rankUpdatedAt), true);
+    assert.equal(savedRanks.rank_source, "manual");
+    assert.equal(savedRanks.faceit_synced_at, null);
 
     const authenticatedSocket = await connectWithRetry(port, {
       headers: { Cookie: registerToken },
@@ -427,7 +626,70 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
       `http://127.0.0.1:${nextPort}/api/auth/me`,
       { headers: { Cookie: loginCookie } },
     );
-    assert.equal((await restoredSession.json()).authenticated, true);
+    const restoredProfile = await restoredSession.json();
+    assert.equal(restoredProfile.authenticated, true);
+    assert.deepEqual(
+      {
+        faceitLevel: restoredProfile.user.faceitLevel,
+        faceitElo: restoredProfile.user.faceitElo,
+        premierRating: restoredProfile.user.premierRating,
+        rankUpdatedAt: restoredProfile.user.rankUpdatedAt,
+      },
+      {
+        faceitLevel: 10,
+        faceitElo: 5000,
+        premierRating: 45000,
+        rankUpdatedAt: savedRanks.rankUpdatedAt,
+      },
+    );
+    const clearElo = await fetch(
+      `http://127.0.0.1:${nextPort}/api/auth/profile/ranks`,
+      {
+        method: "PATCH",
+        headers: {
+          Cookie: loginCookie,
+          Origin: "http://localhost:5173",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ faceitElo: null }),
+      },
+    );
+    assert.equal(clearElo.status, 200);
+    const clearedProfile = (await clearElo.json()).user;
+    assert.deepEqual(
+      {
+        faceitLevel: clearedProfile.faceitLevel,
+        faceitElo: clearedProfile.faceitElo,
+        premierRating: clearedProfile.premierRating,
+      },
+      { faceitLevel: 10, faceitElo: null, premierRating: 45000 },
+    );
+    const lowerBoundaryRanks = await fetch(
+      `http://127.0.0.1:${nextPort}/api/auth/profile/ranks`,
+      {
+        method: "PATCH",
+        headers: {
+          Cookie: loginCookie,
+          Origin: "http://localhost:5173",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          faceitLevel: 1,
+          faceitElo: 100,
+          premierRating: 0,
+        }),
+      },
+    );
+    assert.equal(lowerBoundaryRanks.status, 200);
+    const minimumRanks = (await lowerBoundaryRanks.json()).user;
+    assert.deepEqual(
+      {
+        faceitLevel: minimumRanks.faceitLevel,
+        faceitElo: minimumRanks.faceitElo,
+        premierRating: minimumRanks.premierRating,
+      },
+      { faceitLevel: 1, faceitElo: 100, premierRating: 0 },
+    );
 
     const rejectedOrigin = await fetch(
       `http://127.0.0.1:${nextPort}/api/auth/me`,
@@ -437,6 +699,137 @@ test("account sessions survive reloads, authenticate WebSockets, and revoke on l
   } finally {
     for (const client of clients) client.socket.close();
     await stopServer(server);
+    await rm(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("FACEIT sync resolves nickname and SteamID profiles and limits failures safely", { timeout: 30000 }, async () => {
+  const faceitPort = await getAvailablePort();
+  const { server: faceitServer, requests } = await startFaceitMock(faceitPort);
+  const port = await getAvailablePort();
+  const dataDirectory = await mkdtemp(path.join(os.tmpdir(), "matsikannu-faceit-"));
+  const databasePath = path.join(dataDirectory, "accounts.sqlite");
+  const apiKey = "test-faceit-api-key-must-not-leak";
+  const server = startServer(port, {
+    AUTH_RATE_LIMIT: "5",
+    AUTH_STORE_PATH: databasePath,
+    FACEIT_API_KEY: apiKey,
+    FACEIT_API_BASE_URL: `http://127.0.0.1:${faceitPort}/data/v4`,
+  });
+
+  try {
+    await waitForAuthApi(port, server);
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const registration = await fetch(`${baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "faceituser",
+        password: "correct horse battery staple",
+      }),
+    });
+    assert.equal(registration.status, 201);
+    const cookie = registration.headers.get("set-cookie").split(";", 1)[0];
+    const account = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: cookie },
+    });
+    const accountData = await account.json();
+    assert.equal(accountData.faceit_sync_enabled, true);
+
+    const wrongOrigin = await fetch(`${baseUrl}/api/profile/faceit-sync`, {
+      method: "POST",
+      headers: {
+        Cookie: cookie,
+        Origin: "https://attacker.example",
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    assert.equal(wrongOrigin.status, 403);
+    const missingOrigin = await fetch(`${baseUrl}/api/profile/faceit-sync`, {
+      method: "POST",
+      headers: { Cookie: cookie, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(missingOrigin.status, 403);
+
+    const sync = (body) =>
+      fetch(`${baseUrl}/api/profile/faceit-sync`, {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          Origin: "http://localhost:5173",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+
+    const nicknameSync = await sync({ nickname: "faceit-name" });
+    assert.equal(nicknameSync.status, 200);
+    const nicknameProfile = (await nicknameSync.json()).user;
+    assert.deepEqual(
+      {
+        faceitLevel: nicknameProfile.faceitLevel,
+        faceitElo: nicknameProfile.faceitElo,
+        faceit_nickname: nicknameProfile.faceit_nickname,
+        faceit_player_id: nicknameProfile.faceit_player_id,
+        rank_source: nicknameProfile.rank_source,
+      },
+      {
+        faceitLevel: 8,
+        faceitElo: 2400,
+        faceit_nickname: "VerifiedPlayer",
+        faceit_player_id: "nickname-faceit-player",
+        rank_source: "faceit_api",
+      },
+    );
+    assert.equal(Number.isInteger(nicknameProfile.faceit_synced_at), true);
+    const syncedAccount = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: cookie },
+    });
+    const syncedAccountData = await syncedAccount.json();
+    assert.equal(syncedAccountData.faceit_sync_enabled, true);
+    assert.equal(syncedAccountData.user.faceit_nickname, "VerifiedPlayer");
+    assert.equal(syncedAccountData.user.rank_source, "faceit_api");
+    assert.equal(
+      syncedAccountData.user.faceit_synced_at,
+      nicknameProfile.faceit_synced_at,
+    );
+
+    const database = new Database(databasePath);
+    database
+      .prepare("UPDATE users SET steam_id = ? WHERE username = ?")
+      .run("76561198000000000", "faceituser");
+    database.close();
+    const steamSync = await sync({});
+    assert.equal(steamSync.status, 200);
+    const steamProfile = (await steamSync.json()).user;
+    assert.equal(steamProfile.faceit_nickname, "SteamLinkedPlayer");
+    assert.equal(steamProfile.faceit_player_id, "steam-faceit-player");
+    assert.equal(steamProfile.faceitLevel, 10);
+    assert.equal(steamProfile.faceitElo, 3000);
+
+    assert.equal((await sync({ nickname: "missing" })).status, 404);
+    const upstreamFailure = await sync({ nickname: "upstream-error" });
+    assert.equal(upstreamFailure.status, 502);
+    const upstreamError = await upstreamFailure.json();
+    assert.equal(JSON.stringify(upstreamError).includes(apiKey), false);
+    const upstreamRateLimit = await sync({ nickname: "upstream-rate" });
+    assert.equal(upstreamRateLimit.status, 429);
+    assert.match((await upstreamRateLimit.json()).error, /FACEIT API rajoitti/i);
+    const rateLimited = await sync({ nickname: "faceit-name" });
+    assert.equal(rateLimited.status, 429);
+    assert.equal(rateLimited.headers.has("retry-after"), true);
+
+    assert.equal(requests.length, 5);
+    assert.equal(requests[0].pathname, "/data/v4/players");
+    assert.equal(requests[0].searchParams.get("nickname"), "faceit-name");
+    assert.equal(requests[1].searchParams.get("game"), "cs2");
+    assert.equal(requests[1].searchParams.get("game_player_id"), "76561198000000000");
+    assert.equal(requests.every((request) => request.authorization === `Bearer ${apiKey}`), true);
+  } finally {
+    await stopServer(server);
+    await stopHttpServer(faceitServer);
     await rm(dataDirectory, { recursive: true, force: true });
   }
 });
