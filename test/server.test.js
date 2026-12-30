@@ -964,11 +964,12 @@ test("Steam OpenID supports new accounts, login, and linking only when configure
   const steamApiKey = "steam-test-api-key";
   const auth = createAuthService({
     env: {
-      NODE_ENV: "test",
+      NODE_ENV: "production",
       SESSION_SECRET: "test-session-secret-012345678901234567890",
       AUTH_DB_PATH: ":memory:",
       WEB_ORIGIN: "https://web.example",
-      COOKIE_SECURE: "false",
+      COOKIE_SECURE: "true",
+      COOKIE_SAME_SITE: "Lax",
       STEAM_ENABLED: "true",
       STEAM_REALM: "https://matsikannu-server.example/",
       STEAM_RETURN_URL:
@@ -1018,7 +1019,16 @@ test("Steam OpenID supports new accounts, login, and linking only when configure
       new URL(createdResponse.getHeader("location")).search,
       /steam=created/,
     );
+    assert.equal(new URL(createdResponse.getHeader("location")).origin, "https://web.example");
+    assert.equal(new URL(createdResponse.getHeader("location")).pathname, "/kirjaudu");
     const createdSession = cookieFrom(createdResponse, "matsi_session");
+    const sessionSetCookie = (createdResponse.getHeader("set-cookie") || [])
+      .find((cookie) => cookie.startsWith("matsi_session="));
+    assert.match(sessionSetCookie, /Path=\//i);
+    assert.match(sessionSetCookie, /HttpOnly/i);
+    assert.match(sessionSetCookie, /SameSite=None/i);
+    assert.match(sessionSetCookie, /Secure/i);
+    assert.doesNotMatch(sessionSetCookie, /;\s*Domain=/i);
     assert.ok(
       (createdResponse.getHeader("set-cookie") || [])
         .toString()

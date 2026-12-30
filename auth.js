@@ -249,7 +249,9 @@ export function createAuthService({
   if (production && !cookieSecure) {
     throw new Error("COOKIE_SECURE must be enabled in production.");
   }
-  const sameSite = (env.COOKIE_SAME_SITE || "Lax").toLowerCase();
+  const sameSite = production
+    ? "none"
+    : (env.COOKIE_SAME_SITE || "Lax").toLowerCase();
   if (!["lax", "strict", "none"].includes(sameSite)) {
     throw new Error("COOKIE_SAME_SITE must be Lax, Strict, or None.");
   }
@@ -486,7 +488,6 @@ export function createAuthService({
     `SameSite=${sameSite[0].toUpperCase()}${sameSite.slice(1)}`,
   ];
   if (cookieSecure) cookieAttributes.push("Secure");
-  if (env.COOKIE_DOMAIN) cookieAttributes.push(`Domain=${env.COOKIE_DOMAIN}`);
   const appendSetCookie = (response, cookie) => {
     const existing = response.getHeader?.("Set-Cookie");
     response.setHeader(

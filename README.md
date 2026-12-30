@@ -24,8 +24,7 @@ connection with an account and uses the account username as its initial nick.
 | `AUTH_STORE_PATH` | Persistent deploys | Preferred SQLite path; default is `./data/auth.sqlite`. `AUTH_DB_PATH` remains a supported alias. |
 | `WEB_ORIGIN` | Recommended | Exact frontend origin allowed by CORS and WebSocket origin checks. |
 | `COOKIE_SECURE` | Production | Must be `true` over HTTPS. |
-| `COOKIE_SAME_SITE` | Optional | `Lax` by default; `None` requires secure cookies. |
-| `COOKIE_DOMAIN` | Optional | Set only when a shared cookie domain is intentionally required. |
+| `COOKIE_SAME_SITE` | Development only | Defaults to `Lax`; production always uses `None` for cross-origin web/API sessions. |
 | `TRUST_PROXY` | Render | Set to `true` behind Render so auth throttling uses its forwarded client IP. |
 | `AUTH_RATE_LIMIT` | Optional | Per-IP, per-endpoint attempts per 15-minute window; defaults to `8`. |
 
@@ -96,7 +95,10 @@ sign in with Steam.
 | `STEAM_API_BASE_URL` | No | HTTPS Steam API origin; defaults to `https://api.steampowered.com`. |
 
 Steam login state is one-use, expires after ten minutes, and is bound to a
-short-lived HttpOnly, SameSite=Lax cookie. The callback validates the OpenID
+short-lived HttpOnly, SameSite=Lax cookie. Production session cookies are
+host-only (`Domain` is omitted) and use `Path=/; HttpOnly; SameSite=None;
+Secure` so credentialed requests from the separate web origin can authenticate.
+The callback validates the OpenID
 provider, signed identity fields, nonce freshness, configured return URL, and
 then verifies the assertion with Steam before creating a session or changing
 an account link. `STEAM_API_KEY` may be omitted; in that case login/linking
